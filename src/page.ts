@@ -1,13 +1,11 @@
-import type { App } from "./apps"
-
-// HTML shell for the hub's pages, in the app's name and icon. The styles are
-// shadcn's neutral palette, like the apps themselves.
-export function page(title: string, body: string, app?: App) {
+// HTML shell for the hub's pages. The styles are shadcn's neutral palette,
+// like the apps themselves.
+export function page(title: string, body: string) {
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${app ? `${title} · ${app.name}` : title}</title>
-    <link rel="icon" href="${app?.favicon.path ?? "/logo.png"}" type="${app?.favicon.type ?? "image/png"}">
+    <title>${title === "Luvaflare" ? title : `${title} · Luvaflare`}</title>
+    <link rel="icon" href="/logo.png" type="image/png">
     <style>
       /* Neutral shadcn palette, same values as the apps */
       :root {

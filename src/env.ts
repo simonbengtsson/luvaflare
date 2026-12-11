@@ -1,4 +1,3 @@
-import type { App } from "./apps"
 import type { ApnsSecrets } from "./push"
 
 export type Env = ApnsSecrets & {
@@ -8,8 +7,6 @@ export type Env = ApnsSecrets & {
   // LUVAFLARE_CLIENT_ID overrides OAUTH_CLIENT_ID, e.g. for a dev client
   LUVAFLARE_CLIENT_ID?: string
   LUVAFLARE_CLIENT_SECRET?: string
-  // The client's one redirect URL, for every app (see oauth.ts)
-  OAUTH_CALLBACK_URL: string
 }
 
 // On the flown account
@@ -22,11 +19,3 @@ export function getOAuthClient(env: Env) {
 }
 
 export type OAuthClient = NonNullable<ReturnType<typeof getOAuthClient>>
-
-// The app's static files and bundle live in public/<id>, the hub's own in
-// public/luvaflare
-export function fetchAsset(env: Env, app: App | null, request: Request, path: string) {
-  return env.ASSETS.fetch(
-    new Request(new URL(`/${app?.id ?? "luvaflare"}${path}`, request.url), request),
-  )
-}

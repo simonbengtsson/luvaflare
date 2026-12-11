@@ -1,6 +1,6 @@
-import { type App, capitalize } from "./apps"
+import { type App, apps, capitalize, findApp } from "./apps"
 import { createApi } from "./cloudflareApi"
-import { type Env, fetchAsset } from "./env"
+import type { Env } from "./env"
 import { getAccessToken, getCookie } from "./oauth"
 import { escape, page } from "./page"
 import {
@@ -11,21 +11,23 @@ import {
   provision,
 } from "./provision"
 
-// Pages after signing in with Cloudflare (/connect): the user's installs of
-// the app (Luvachat calls them workspaces, Luvagit instances) with Open and
-// Update, and creating new ones. Creating and updating go through POST
-// /api/<plural>, which streams each step as a line of JSON so the page can
-// show progress. Apps with a native app open /<plural>?client=native, which
-// makes Open sign in to the app instead.
+// The hub's main page (/): signed out, what Luvaflare is and what signing in
+// allows. Signed in, the user's installs of every app across their Cloudflare
+// accounts with Open and Update, and a form to create one. Creating and
+// updating go through POST /api/installs, which streams each step as a line
+// of JSON so the page can show progress. A native app opens /?native=<id>,
+// which shows only that app and makes Open sign in to the app instead.
 
 // Matches isValidSlug
 const NAME_RULE =
   "Use up to 40 lowercase letters, numbers and dashes, starting and ending with a letter or number."
+const NATIVE_COOKIE = "luvaflare_native"
 
 type Install = {
+  app: App
   accountId: string
   accountName: string
-  name: string
+  slug: string
   url: string | null
   version: string | null
 }
@@ -33,58 +35,57 @@ type Install = {
 export async function handleInstancePages(
   request: Request,
   env: Env,
-  app: App,
 ): Promise<Response | null> {
   const url = new URL(request.url)
-  const listPath = `/${app.noun.plural}`
-  const apiPath = `/api/${app.noun.plural}`
-  if (url.pathname === "/new") {
-    return Response.redirect(`${url.origin}${listPath}`, 302)
-  }
-  if (url.pathname !== listPath && url.pathname !== apiPath) {
+  if (url.pathname !== "/" && url.pathname !== "/api/installs") {
     return null
   }
 
   // Remember native mode through the Cloudflare sign-in
-  const clientCookie = `${app.id}_client`
-  const client = url.searchParams.get("client")
-  if (client) {
+  const native = url.searchParams.get("native")
+  if (native !== null) {
+    const appId = findApp(native)?.nativeRedirect ? native : ""
     return new Response(null, {
       status: 302,
       headers: {
-        location: listPath,
-        "set-cookie": `${clientCookie}=${client === "native" ? "native" : ""}; Path=/; HttpOnly; Secure; SameSite=Lax`,
+        location: "/",
+        "set-cookie": `${NATIVE_COOKIE}=${appId}; Path=/; HttpOnly; Secure; SameSite=Lax`,
       },
     })
   }
-  const nativeRedirect =
-    getCookie(request, clientCookie) === "native" ? app.nativeRedirect : undefined
+  const nativeApp = findApp(getCookie(request, NATIVE_COOKIE) ?? "")
+  const shownApps = nativeApp?.nativeRedirect ? [nativeApp] : apps
 
-  const token = await getAccessToken(request, env, app)
+  const token = await getAccessToken(request, env)
   if (!token) {
-    return url.pathname === apiPath
-      ? Response.json({ error: "Signed out" }, { status: 401 })
-      : signInPage(app)
+    return url.pathname === "/"
+      ? signInPage(shownApps)
+      : Response.json({ error: "Signed out" }, { status: 401 })
   }
 
-  const readBundleFile = (name: string) =>
-    fetchAsset(env, app, request, `/bundle/${name}`).then((response) => {
-      if (!response.ok) {
-        throw new Error(`No ${app.id} bundle. Run scripts/bundle.ts before deploying.`)
-      }
-      return response.json()
-    })
+  const readBundleFile = (app: App, name: string) =>
+    env.ASSETS.fetch(new Request(new URL(`/${app.id}/bundle/${name}`, request.url))).then(
+      (response) => {
+        if (!response.ok) {
+          throw new Error(`No ${app.id} bundle. Run scripts/bundle.ts before deploying.`)
+        }
+        return response.json()
+      },
+    )
 
-  if (url.pathname === apiPath && request.method === "POST") {
-    const { accountId, name } = (await request.json()) as {
+  if (url.pathname === "/api/installs") {
+    const { appId, accountId, name } = (await request.json()) as {
+      appId: string
       accountId: string
       name: string
     }
+    const app = findApp(appId)!
     const slug = name.trim().toLowerCase()
     if (!isValidSlug(slug)) {
       return Response.json({ error: NAME_RULE }, { status: 400 })
     }
-    const bundle = (await readBundleFile("bundle.json")) as Bundle
+    const bundle = (await readBundleFile(app, "bundle.json")) as Bundle
+    const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
 
     const { readable, writable } = new TransformStream()
     const writer = writable.getWriter()
@@ -113,31 +114,40 @@ export async function handleInstancePages(
     })
   }
 
-  const { version } = (await readBundleFile("version.json")) as { version: string }
-  return listPage(app, token, version, nativeRedirect)
+  const versions = Object.fromEntries(
+    await Promise.all(
+      shownApps.map(async (app) => [
+        app.id,
+        ((await readBundleFile(app, "version.json")) as { version: string }).version,
+      ]),
+    ),
+  )
+  return listPage(shownApps, token, versions, nativeApp)
 }
 
 async function listPage(
-  app: App,
+  shownApps: App[],
   token: string,
-  latestVersion: string,
-  nativeRedirect: string | undefined,
+  latestVersions: Record<string, string>,
+  nativeApp: App | undefined,
 ) {
-  const { singular, plural, article } = app.noun
   const accounts = await createApi(token)<{ id: string; name: string }[]>(
     "GET",
     "/accounts",
   )
   const installs = (
-    await Promise.all(accounts.map((account) => listInstalls(app, token, account)))
+    await Promise.all(accounts.map((account) => listInstalls(shownApps, token, account)))
   ).flat()
 
   const rows = installs
     .map((install) => {
-      const slug = install.name.slice(app.id.length + 1)
+      const { app, slug } = install
+      const latestVersion = latestVersions[app.id]
       const hasUpdate = install.version !== latestVersion
+      const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
       // The address opens the install, like Open
       const details = [
+        `${app.name} ${app.noun.singular}`,
         install.url &&
           `<a href="${escape(openHref(install.url, nativeRedirect))}">${escape(new URL(install.url).host)}</a>`,
         escape(install.accountName),
@@ -145,6 +155,7 @@ async function listPage(
         .filter(Boolean)
         .join(" · ")
       return `<li>
+        <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
         <div class="info">
           <strong>${escape(slug)}</strong>${
             hasUpdate
@@ -157,6 +168,7 @@ async function listPage(
           ${
             hasUpdate
               ? `<form data-install data-title="Updating ${escape(slug)}">
+                  <input type="hidden" name="appId" value="${app.id}">
                   <input type="hidden" name="accountId" value="${install.accountId}">
                   <input type="hidden" name="name" value="${escape(slug)}">
                   <button type="submit" class="btn btn-sm btn-ghost">Update</button>
@@ -172,25 +184,36 @@ async function listPage(
       </li>`
     })
     .join("")
-  const options = accounts
+  const appOptions = shownApps
+    .map(
+      (app) =>
+        `<option value="${app.id}">${escape(`${app.name}: ${app.description}`)}</option>`,
+    )
+    .join("")
+  const accountOptions = accounts
     .map((account) => `<option value="${account.id}">${escape(account.name)}</option>`)
     .join("")
+  const createTitle = nativeApp
+    ? `Create ${nativeApp.noun.article} ${nativeApp.noun.singular}`
+    : "Create an app"
 
   return page(
-    `Your ${plural}`,
+    "Your apps",
     `<div id="main">${
       installs.length
         ? `<ul class="card list">${rows}</ul>`
-        : `<div class="card list"><p class="hint">No ${app.name} ${plural} yet in your Cloudflare accounts.</p></div>`
+        : `<div class="card list"><p class="hint">Nothing installed yet in your Cloudflare accounts.</p></div>`
     }
     <form data-install data-title="Creating {name}" class="card">
-      <h2>Create ${article} ${singular}</h2>
+      <h2>${createTitle}</h2>
+      <label for="appId">App</label>
+      <select id="appId" name="appId">${appOptions}</select>
       <label for="accountId">Cloudflare account</label>
-      <select id="accountId" name="accountId">${options}</select>
-      <label for="name">${capitalize(singular)} name</label>
+      <select id="accountId" name="accountId">${accountOptions}</select>
+      <label for="name">Name</label>
       <input id="name" name="name" required placeholder="acme" maxlength="40" pattern="[a-z0-9]([a-z0-9\\-]*[a-z0-9])?" title="${NAME_RULE}" autocapitalize="none">
-      <p class="hint">Lowercase letters, numbers and dashes. Used in the ${singular}'s web address and in its resource names in Cloudflare.</p>
-      <button type="submit" class="btn btn-primary">Create ${singular}</button>
+      <p class="hint">Lowercase letters, numbers and dashes. Used in the web address and in the resource names in Cloudflare.</p>
+      <button type="submit" class="btn btn-primary">Create</button>
     </form>
     </div>
     <section id="progress" class="card" hidden>
@@ -201,21 +224,19 @@ async function listPage(
         <div class="buttons"></div>
       </div>
     </section>
-    <script>${installScript(app)}</script>`,
-    app,
+    <script>${installScript()}</script>`,
   )
 }
 
-// The app's workers in an account: named <id>-* and carrying the
+// The apps' workers in an account: named <id>-* and carrying the app's
 // <ID>_VERSION marker the installer sets
 async function listInstalls(
-  app: App,
+  shownApps: App[],
   token: string,
   account: { id: string; name: string },
 ): Promise<Install[]> {
   const api = createApi(token)
   const base = `/accounts/${account.id}/workers`
-  const versionBinding = getVersionBinding(app)
   const [scripts, subdomain] = await Promise.all([
     api<{ id: string }[]>("GET", `${base}/scripts`).catch(() => []),
     api<{ subdomain: string }>("GET", `${base}/subdomain`)
@@ -224,56 +245,77 @@ async function listInstalls(
   ])
 
   const installs = await Promise.all(
-    scripts
-      .filter((script) => script.id.startsWith(`${app.id}-`))
-      .map(async (script) => {
-        const settings = await api<{
-          bindings: { name: string; text?: string }[]
-        }>("GET", `${base}/scripts/${script.id}/settings`).catch(() => null)
-        const marker = settings?.bindings.find(
-          (binding) => binding.name === versionBinding,
-        )
-        if (!marker) {
-          return null
-        }
-        return {
-          accountId: account.id,
-          accountName: account.name,
-          name: script.id,
-          url: subdomain ? `https://${script.id}.${subdomain}.workers.dev` : null,
-          version: marker.text ?? null,
-        }
-      }),
+    scripts.map(async (script) => {
+      const app = shownApps.find((app) => script.id.startsWith(`${app.id}-`))
+      if (!app) {
+        return null
+      }
+      const settings = await api<{
+        bindings: { name: string; text?: string }[]
+      }>("GET", `${base}/scripts/${script.id}/settings`).catch(() => null)
+      const marker = settings?.bindings.find(
+        (binding) => binding.name === getVersionBinding(app),
+      )
+      if (!marker) {
+        return null
+      }
+      return {
+        app,
+        accountId: account.id,
+        accountName: account.name,
+        slug: script.id.slice(app.id.length + 1),
+        url: subdomain ? `https://${script.id}.${subdomain}.workers.dev` : null,
+        version: marker.text ?? null,
+      }
+    }),
   )
   return installs.filter((install) => install !== null)
 }
 
-// Explains why we need Cloudflare and what the sign-in allows before
-// sending the user to Cloudflare's consent page (/connect)
-function signInPage(app: App) {
-  const { singular, article } = app.noun
+// What Luvaflare is and what the sign-in allows, before sending the user to
+// Cloudflare's consent page (/connect). One sign-in covers every app, so it
+// lists what all of them need.
+function signInPage(shownApps: App[]) {
+  const resourceLabels = {
+    r2: "Create R2 buckets",
+    d1: "Create D1 databases",
+    artifacts: "Create Artifacts namespaces",
+  }
   const permissions = [
-    ["Create and update Workers", `Runs your ${singular}'s server and web app.`],
-    ...app.resources.map((resource) => [
-      {
-        r2: "Create R2 buckets",
-        d1: "Create D1 databases",
-        artifacts: "Create Artifacts namespaces",
-      }[resource.type],
-      resource.purpose,
-    ]),
+    ["Create and update Workers", "Runs each app's server and web app."],
+    ...Object.entries(resourceLabels).flatMap(([type, label]) => {
+      const purposes = apps.flatMap((app) =>
+        app.resources
+          .filter((resource) => resource.type === type)
+          .map((resource) => `${app.name}: ${resource.purpose}`),
+      )
+      return purposes.length ? [[label, purposes.join(" ")]] : []
+    }),
     [
       "Set up Cloudflare Access",
-      `Only members of your Cloudflare account can sign in to the ${singular}.`,
+      "Only members of your Cloudflare account can sign in to your apps.",
     ],
-    ["Read your account details", `Lists your accounts and ${app.noun.plural} here.`],
+    ["Read your account details", "Lists your accounts and apps here."],
   ]
+  const appItems = shownApps
+    .map(
+      (app) => `<li>
+        <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
+        <div class="info">
+          <strong>${escape(app.name)}</strong>
+          <small>${escape(app.description)}</small>
+        </div>
+      </li>`,
+    )
+    .join("")
   return page(
-    "Sign in with Cloudflare",
-    `<section class="card">
-      <h2>${app.name} runs on your own Cloudflare account</h2>
-      <p class="hint">Sign in with Cloudflare to create ${article} ${singular} or update one you already have. Everything runs in your account, and ${app.dataStaysText}</p>
-      <p class="perms-title">${app.name} will be able to</p>
+    "Luvaflare",
+    `<p class="hint lead">Apps you run on your own Cloudflare account. Sign in with Cloudflare, pick an app and a name, and it's set up in your account in a minute. Your data stays there, and only members of your account can sign in.</p>
+    <ul class="card list">${appItems}</ul>
+    <section class="card">
+      <h2>Sign in with Cloudflare</h2>
+      <p class="hint">To create an app or update one you already have.</p>
+      <p class="perms-title">Luvaflare will be able to</p>
       <ul class="steps perms">${permissions
         .map(
           ([label, reason]) =>
@@ -281,9 +323,8 @@ function signInPage(app: App) {
         )
         .join("")}</ul>
       <div class="buttons"><a class="btn btn-primary" href="/connect">Sign in with Cloudflare</a></div>
-      <p class="hint">Cloudflare asks you to approve this. ${app.name} doesn't store your sign-in on its servers: it's kept in your browser for an hour.</p>
+      <p class="hint">Cloudflare asks you to approve this. Luvaflare doesn't store your sign-in on its servers: it's kept in your browser for an hour.</p>
     </section>`,
-    app,
   )
 }
 
@@ -303,20 +344,17 @@ function openHref(installUrl: string, nativeRedirect: string | undefined) {
     : installUrl
 }
 
-// Runs the install forms through /api/<plural> and shows each step as it
+// Runs the install forms through /api/installs and shows each step as it
 // streams in: pending, running (spinner), done or failed
-function installScript(app: App) {
-  const { singular, plural } = app.noun
-  const config = {
-    steps: getProvisionSteps(app),
-    apiPath: `/api/${plural}`,
-    listPath: `/${plural}`,
-    ready: `${capitalize(singular)} ready`,
-    back: `Back to your ${plural}`,
-  }
+function installScript() {
+  const config = Object.fromEntries(
+    apps.map((app) => [
+      app.id,
+      { steps: getProvisionSteps(app), ready: `${capitalize(app.noun.singular)} ready` },
+    ]),
+  )
   return `
-const CONFIG = ${JSON.stringify(config).replace(/</g, "\\u003c")}
-const STEPS = CONFIG.steps
+const APPS = ${JSON.stringify(config).replace(/</g, "\\u003c")}
 const main = document.getElementById("main")
 const progress = document.getElementById("progress")
 const list = progress.querySelector(".steps")
@@ -350,13 +388,14 @@ function button(label, className, onClick) {
 
 async function install(form) {
   const data = Object.fromEntries(new FormData(form))
+  const app = APPS[data.appId]
   main.hidden = true
   progress.hidden = false
   result.hidden = true
   progress.querySelector("h2").textContent =
     form.dataset.title.replace("{name}", data.name.trim().toLowerCase()) + "…"
   list.replaceChildren(
-    ...STEPS.map((label) => {
+    ...app.steps.map((label) => {
       const item = document.createElement("li")
       item.innerHTML = "<span></span><div><div></div><small></small></div>"
       item.querySelector("div div").textContent = label
@@ -368,7 +407,7 @@ async function install(form) {
   isRunning = true
   let done = null
   try {
-    const response = await fetch(CONFIG.apiPath, {
+    const response = await fetch("/api/installs", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(data),
@@ -390,7 +429,7 @@ async function install(form) {
       for (const line of lines.filter(Boolean)) {
         const event = JSON.parse(line)
         if (event.type === "step") {
-          setStep(list.children[STEPS.indexOf(event.label)], event.status, event.detail)
+          setStep(list.children[app.steps.indexOf(event.label)], event.status, event.detail)
         } else {
           done = event
         }
@@ -406,14 +445,12 @@ async function install(form) {
     setStep(item, "failed", "Something went wrong. Try again, every step can be rerun.")
   }
   const isReady = Boolean(done && done.url)
-  progress.querySelector("h2").textContent = isReady
-    ? CONFIG.ready
-    : "Something went wrong"
+  progress.querySelector("h2").textContent = isReady ? app.ready : "Something went wrong"
   result.querySelector(".hint").textContent = isReady
     ? "Members of your Cloudflare account sign in with Cloudflare."
     : "Fix the failed step if it says how, then try again. Every step can be rerun."
-  const back = button(CONFIG.back, "btn")
-  back.href = CONFIG.listPath
+  const back = button("Back to your apps", "btn")
+  back.href = "/"
   if (isReady) {
     const open = button(done.label, "btn btn-primary")
     open.href = done.url

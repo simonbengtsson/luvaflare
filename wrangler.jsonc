@@ -9,20 +9,10 @@
 	"workers_dev": false,
 	"preview_urls": false,
 	"compatibility_date": "2026-12-08",
-	// The hub itself (the page listing the apps, and the OAuth callback), then
-	// each app's hosts in src/apps.ts
-	"routes": [
-		{ "pattern": "luvaflare.flown.io", "custom_domain": true },
-		{ "pattern": "luvachat.flown.io", "custom_domain": true },
-		{ "pattern": "luvagit.flown.io", "custom_domain": true },
-	],
-	"vars": {
-		// The OAuth client's only redirect URL, shared by every app
-		"OAUTH_CALLBACK_URL": "https://luvaflare.flown.io/oauth/callback",
-	},
-	// public/<app> holds each app's static files and its bundle (built by
-	// scripts/bundle.ts), and public/luvaflare the hub's own. The worker runs first since the app is picked by
-	// hostname, then serves them through the ASSETS binding.
+	"routes": [{ "pattern": "luvaflare.flown.io", "custom_domain": true }],
+	// public/<id> holds each app's static files and its bundle (built by
+	// scripts/bundle.ts), served at /<id>/. The worker runs first, then serves
+	// them through the ASSETS binding.
 	"assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": true },
 	"ratelimits": [
 		{
@@ -36,12 +26,10 @@
 		"enabled": true,
 	},
 	"env": {
-		// `bun run dev`. Without routes, since wrangler dev rewrites every
-		// request to the first route's host and the app is picked by host
-		// (open http://<app>.localhost:8787). Bindings aren't inherited.
+		// `bun run dev` (http://localhost:8787), without the custom domain.
+		// Bindings aren't inherited.
 		"dev": {
 			"routes": [],
-			"vars": { "OAUTH_CALLBACK_URL": "http://localhost:8787/oauth/callback" },
 			"ratelimits": [
 				{
 					"name": "PUSH_RATE_LIMIT",
