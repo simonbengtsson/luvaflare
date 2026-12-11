@@ -21,7 +21,7 @@ export default {
     }
     const app = findApp(url.hostname)
     if (!app) {
-      return appIndex(url)
+      return url.pathname === "/" ? hubPage(url) : fetchAsset(env, null, request, url.pathname)
     }
 
     if (url.pathname === "/push/apns" && request.method === "POST") {
@@ -51,18 +51,30 @@ export default {
   },
 }
 
-// On hosts that aren't an app's, e.g. the workers.dev address or plain
-// localhost in dev
-function appIndex(url: URL) {
-  const links = apps
+// The hub's own host (and plain localhost in dev): what Luvaflare is, and
+// a link to each app
+function hubPage(url: URL) {
+  const items = apps
     .map((app) => {
-      const host = app.hosts[0] ?? `${app.id}.localhost${url.port ? `:${url.port}` : ""}`
-      const protocol = host.includes("localhost") ? "http" : "https"
-      return `<li><a href="${protocol}://${escape(host)}">${escape(app.name)}</a> <small>${escape(host)}</small></li>`
+      const origin =
+        url.hostname === "localhost" || !app.hosts[0]
+          ? `http://${app.id}.localhost${url.port ? `:${url.port}` : ""}`
+          : `https://${app.hosts[0]}`
+      return `<li>
+        <img class="app-icon" src="${escape(origin + app.favicon.path)}" alt="">
+        <div class="info">
+          <strong>${escape(app.name)}</strong>
+          <small>${escape(app.description)}</small>
+        </div>
+        <div class="actions">
+          <a class="btn btn-sm" href="${escape(`${origin}/${app.noun.plural}`)}">Get ${escape(app.name)}</a>
+        </div>
+      </li>`
     })
     .join("")
   return page(
     "Luvaflare",
-    `<p class="hint">Each app has its own address:</p><ul>${links}</ul>`,
+    `<p class="hint lead">Apps you run on your own Cloudflare account. Sign in with Cloudflare, pick a name, and the app is set up in your account in a minute. Your data stays there, and only members of your account can sign in.</p>
+    <ul class="card list">${items}</ul>`,
   )
 }

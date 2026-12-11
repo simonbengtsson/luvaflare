@@ -21,6 +21,8 @@ export type Resource = {
 export type App = {
   id: string
   name: string
+  // One line on the hub's page, e.g. "Team chat with channels, DMs and threads."
+  description: string
   // Hostnames that serve this app. <id>.localhost works too (for wrangler dev)
   hosts: string[]
   // What one install is called, e.g. workspace. The list is at /<plural>
@@ -45,7 +47,8 @@ export const apps: App[] = [
   {
     id: "luvachat",
     name: "Luvachat",
-    hosts: ["luvaflare.flown.io"],
+    description: "Team chat with channels, DMs, threads and search.",
+    hosts: ["luvachat.flown.io"],
     noun: { singular: "workspace", plural: "workspaces", article: "a" },
     favicon: { path: "/favicon.png", type: "image/png" },
     dataStaysText: "your messages and files stay there.",
@@ -63,6 +66,7 @@ export const apps: App[] = [
   {
     id: "luvagit",
     name: "Luvagit",
+    description: "Git hosting for your repos, with the basics around them.",
     hosts: ["luvagit.flown.io"],
     noun: { singular: "instance", plural: "instances", article: "an" },
     favicon: { path: "/favicon.svg", type: "image/svg+xml" },

@@ -23,9 +23,10 @@ export function getOAuthClient(env: Env) {
 
 export type OAuthClient = NonNullable<ReturnType<typeof getOAuthClient>>
 
-// The app's static files and bundle live in public/<id>
-export function fetchAsset(env: Env, app: App, request: Request, path: string) {
+// The app's static files and bundle live in public/<id>, the hub's own in
+// public/luvaflare
+export function fetchAsset(env: Env, app: App | null, request: Request, path: string) {
   return env.ASSETS.fetch(
-    new Request(new URL(`/${app.id}${path}`, request.url), request),
+    new Request(new URL(`/${app?.id ?? "luvaflare"}${path}`, request.url), request),
   )
 }

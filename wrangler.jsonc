@@ -6,12 +6,14 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "luvaflare",
 	"main": "src/index.ts",
-	"workers_dev": true,
+	"workers_dev": false,
 	"preview_urls": false,
 	"compatibility_date": "2026-12-08",
-	// Each app's hosts in src/apps.ts (Luvachat is on luvaflare.flown.io for now)
+	// The hub itself (the page listing the apps, and the OAuth callback), then
+	// each app's hosts in src/apps.ts
 	"routes": [
 		{ "pattern": "luvaflare.flown.io", "custom_domain": true },
+		{ "pattern": "luvachat.flown.io", "custom_domain": true },
 		{ "pattern": "luvagit.flown.io", "custom_domain": true },
 	],
 	"vars": {
@@ -19,7 +21,7 @@
 		"OAUTH_CALLBACK_URL": "https://luvaflare.flown.io/oauth/callback",
 	},
 	// public/<app> holds each app's static files and its bundle (built by
-	// scripts/bundle.ts). The worker runs first since the app is picked by
+	// scripts/bundle.ts), and public/luvaflare the hub's own. The worker runs first since the app is picked by
 	// hostname, then serves them through the ASSETS binding.
 	"assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": true },
 	"ratelimits": [

@@ -7,7 +7,7 @@ export function page(title: string, body: string, app?: App) {
     `<!doctype html><html lang="en"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>${app ? `${title} · ${app.name}` : title}</title>
-    ${app ? `<link rel="icon" href="${app.favicon.path}" type="${app.favicon.type}">` : ""}
+    <link rel="icon" href="${app?.favicon.path ?? "/logo.png"}" type="${app?.favicon.type ?? "image/png"}">
     <style>
       /* Neutral shadcn palette, same values as the apps */
       :root {
@@ -73,6 +73,8 @@ export function page(title: string, body: string, app?: App) {
       .list .info small a:hover { color: hsl(var(--foreground)); text-decoration: underline; }
       .list .actions { display: flex; gap: 8px; }
       .list .hint { margin: 0; padding: 20px 0; }
+      .app-icon { flex: none; width: 40px; height: 40px; border: 1px solid hsl(var(--border)); border-radius: 10px; }
+      .lead { font-size: 16px; margin: -12px 0 32px; }
       .badge {
         display: inline-block; margin-left: 6px; padding: 1px 8px; vertical-align: 1px;
         font-size: 12px; font-weight: 500; border-radius: 999px;
