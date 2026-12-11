@@ -71,6 +71,8 @@ export const apps: App[] = [
       },
       { type: "artifacts", binding: "ARTIFACTS", purpose: "Stores your Git repos." },
     ],
+    // Git over HTTPS, which signs in with an access token instead of Access
+    publicPaths: ["/*/info/refs", "/*/git-upload-pack", "/*/git-receive-pack"],
   },
 ]
 
