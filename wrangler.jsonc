@@ -1,0 +1,52 @@
+// Luvaflare: the hub for Luvachat, Luvagit and future Luva apps (see
+// src/apps.ts). Deploy with `bun run deploy`, which builds the app bundles
+// first. Secrets: LUVAFLARE_CLIENT_SECRET (the OAuth client), and
+// APNS_KEY_ID, APNS_TEAM_ID and APNS_PRIVATE_KEY for the push relay.
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "luvaflare",
+	"main": "src/index.ts",
+	"workers_dev": true,
+	"preview_urls": false,
+	"compatibility_date": "2026-12-08",
+	// Each app's hosts in src/apps.ts (Luvachat is on luvaflare.flown.io for now)
+	"routes": [
+		{ "pattern": "luvaflare.flown.io", "custom_domain": true },
+		{ "pattern": "luvagit.flown.io", "custom_domain": true },
+	],
+	"vars": {
+		// The OAuth client's only redirect URL, shared by every app
+		"OAUTH_CALLBACK_URL": "https://luvaflare.flown.io/oauth/callback",
+	},
+	// public/<app> holds each app's static files and its bundle (built by
+	// scripts/bundle.ts). The worker runs first since the app is picked by
+	// hostname, then serves them through the ASSETS binding.
+	"assets": { "directory": "public", "binding": "ASSETS", "run_worker_first": true },
+	"ratelimits": [
+		{
+			// Per device token, so one install can't flood a device
+			"name": "PUSH_RATE_LIMIT",
+			"namespace_id": "1001",
+			"simple": { "limit": 30, "period": 60 },
+		},
+	],
+	"observability": {
+		"enabled": true,
+	},
+	"env": {
+		// `bun run dev`. Without routes, since wrangler dev rewrites every
+		// request to the first route's host and the app is picked by host
+		// (open http://<app>.localhost:8787). Bindings aren't inherited.
+		"dev": {
+			"routes": [],
+			"vars": { "OAUTH_CALLBACK_URL": "http://localhost:8787/oauth/callback" },
+			"ratelimits": [
+				{
+					"name": "PUSH_RATE_LIMIT",
+					"namespace_id": "1001",
+					"simple": { "limit": 30, "period": 60 },
+				},
+			],
+		},
+	},
+}

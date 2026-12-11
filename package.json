@@ -1,0 +1,17 @@
+{
+  "name": "luvaflare",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev -e dev --port 8787",
+    "bundle": "bun scripts/bundle.ts",
+    "deploy": "bun scripts/bundle.ts && wrangler deploy",
+    "check": "tsc --noEmit && tsc --noEmit -p scripts",
+    "types": "wrangler types --include-env=false"
+  },
+  "devDependencies": {
+    "bun-types": "^1.4.5",
+    "typescript": "^7.0.2",
+    "wrangler": "4.173.0"
+  }
+}
