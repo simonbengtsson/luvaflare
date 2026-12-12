@@ -1,10 +1,14 @@
-import { apps, type Resource } from "./apps"
+import { findApp } from "./apps"
 import { type Env, getOAuthClient, type OAuthClient } from "./env"
 import { escape, page } from "./page"
+import { getScopes } from "./permissions"
 
-// Sign in with Cloudflare OAuth, once for every app. The access token is kept
-// in an encrypted cookie for its lifetime (an hour) so the user can create
-// installs with it; nothing is stored on the server. The OAuth client is
+// Sign in with Cloudflare OAuth. /connect?app=<id> asks for what that app
+// needs on top of what's already approved, /connect alone for what listing
+// installs needs (see permissions.ts), and ?next=<path> is where to go after. Override the scopes with
+// /connect?scope=a+b+c to experiment. The access token and its scopes are kept
+// in an encrypted cookie for the token's lifetime (an hour) so the user can
+// create installs with it; nothing is stored on the server. The OAuth client is
 // OAUTH_CLIENT_ID in env.ts (secret LUVAFLARE_CLIENT_SECRET), with redirect
 // URLs https://luvaflare.flown.io/oauth/callback and
 // http://localhost:8787/oauth/callback (bun run dev).
@@ -12,30 +16,6 @@ import { escape, page } from "./page"
 // Wrangler's endpoints (the self-managed client docs don't list them yet)
 const AUTHORIZE_URL = "https://dash.cloudflare.com/oauth2/auth"
 const TOKEN_URL = "https://dash.cloudflare.com/oauth2/token"
-
-// What provisioning needs (from `cf iam oauth-scopes list`), plus every app's
-// resources. Override with /connect?scope=a+b+c to experiment.
-const BASE_SCOPES = [
-  "account-settings.read",
-  "user-details.read",
-  // "Workers: Admin" in the dashboard. Editor can't create new Workers
-  "workers-scripts.admin",
-  "access.write",
-  "access-acct.write",
-  "offline_access",
-]
-const RESOURCE_SCOPES: Record<Resource["type"], string> = {
-  r2: "workers-r2.write",
-  d1: "d1.write",
-  artifacts: "artifacts.write",
-}
-
-function getScopes() {
-  const resourceScopes = apps.flatMap((app) =>
-    app.resources.map((resource) => RESOURCE_SCOPES[resource.type]),
-  )
-  return [...new Set([...BASE_SCOPES, ...resourceScopes])].join(" ")
-}
 
 const FLOW_COOKIE = "luvaflare_oauth"
 const SESSION_COOKIE = "luvaflare_session"
@@ -48,15 +28,27 @@ export async function startOAuth(request: Request, env: Env) {
     return notConfiguredPage()
   }
   const url = new URL(request.url)
+  const app = findApp(url.searchParams.get("app") ?? "")
+  const session = await getSession(request, env)
+  // Keeps what's already approved, so installing another app adds to it
+  const scopes = [...new Set([...(session?.scopes ?? []), ...getScopes(app)])]
+  const scope = url.searchParams.get("scope") ?? scopes.join(" ")
+  const next = getLocalPath(
+    url.searchParams.get("next") ?? (app ? `/install/${app.id}` : "/my-apps"),
+  )
+  if (session && scopes.length === session.scopes.length) {
+    return new Response(null, { status: 302, headers: { location: next } })
+  }
   const state = randomString()
   const verifier = randomString()
+  const flow = base64Url(new TextEncoder().encode(JSON.stringify({ scope, next })))
 
   const authorizeUrl = new URL(AUTHORIZE_URL)
   authorizeUrl.search = new URLSearchParams({
     response_type: "code",
     client_id: client.id,
     redirect_uri: `${url.origin}/oauth/callback`,
-    scope: url.searchParams.get("scope") ?? getScopes(),
+    scope,
     state,
     code_challenge: await sha256Base64Url(verifier),
     code_challenge_method: "S256",
@@ -66,7 +58,7 @@ export async function startOAuth(request: Request, env: Env) {
     status: 302,
     headers: {
       location: authorizeUrl.toString(),
-      "set-cookie": `${FLOW_COOKIE}=${state}.${verifier}; Path=/oauth; Max-Age=600; HttpOnly; Secure; SameSite=Lax`,
+      "set-cookie": `${FLOW_COOKIE}=${state}.${verifier}.${flow}; Path=/oauth; Max-Age=600; HttpOnly; Secure; SameSite=Lax`,
     },
   })
 }
@@ -81,9 +73,9 @@ export async function handleOAuthCallback(request: Request, env: Env) {
     return page("Sign-in failed", `<pre>${escape(url.search)}</pre>`)
   }
 
-  const [state, verifier] = (getCookie(request, FLOW_COOKIE) ?? "").split(".")
+  const [state, verifier, flow] = (getCookie(request, FLOW_COOKIE) ?? "").split(".")
   if (!state || state !== url.searchParams.get("state")) {
-    return page("Sign-in expired", `<p><a href="/connect">Try again</a></p>`)
+    return page("Sign-in expired", `<p><a href="/">Start over</a></p>`)
   }
 
   const tokenResponse = await fetch(TOKEN_URL, {
@@ -103,24 +95,45 @@ export async function handleOAuthCallback(request: Request, env: Env) {
     return page("Token exchange failed", `<pre>${escape(JSON.stringify(token, null, 2))}</pre>`)
   }
 
+  const { scope, next } = JSON.parse(new TextDecoder().decode(fromBase64Url(flow))) as {
+    scope: string
+    next: string
+  }
+  // The token response only has to list the scopes if they differ
+  const session: Session = {
+    token: token.access_token as string,
+    scopes: ((token.scope as string | undefined) ?? scope).split(" "),
+  }
   return new Response(null, {
     status: 302,
     headers: [
-      ["location", "/"],
+      ["location", getLocalPath(next)],
       ["set-cookie", `${FLOW_COOKIE}=; Path=/oauth; Max-Age=0`],
       [
         "set-cookie",
-        `${SESSION_COOKIE}=${await encrypt(client, token.access_token as string)}; Path=/; Max-Age=${Number(token.expires_in) - 60}; HttpOnly; Secure; SameSite=Lax`,
+        `${SESSION_COOKIE}=${await encrypt(client, JSON.stringify(session))}; Path=/; Max-Age=${Number(token.expires_in) - 60}; HttpOnly; Secure; SameSite=Lax`,
       ],
     ],
   })
 }
 
-// The signed-in user's access token, or null when signed out or expired
-export async function getAccessToken(request: Request, env: Env) {
+// Only paths on the hub, not //other.site
+function getLocalPath(path: string) {
+  return /^\/([^/\\]|$)/.test(path) ? path : "/"
+}
+
+export type Session = { token: string; scopes: string[] }
+
+// The signed-in user's access token and its scopes, or null when signed out
+// or expired
+export async function getSession(request: Request, env: Env): Promise<Session | null> {
   const client = getOAuthClient(env)
   const value = getCookie(request, SESSION_COOKIE)
-  return client && value ? decrypt(client, value).catch(() => null) : null
+  return client && value
+    ? decrypt(client, value)
+        .then((json) => JSON.parse(json) as Session)
+        .catch(() => null)
+    : null
 }
 
 export function getCookie(request: Request, name: string) {

@@ -5,8 +5,10 @@ import { handleOAuthCallback, startOAuth } from "./oauth"
 import { handlePush } from "./push"
 
 // Luvaflare: the hub for the Luva apps that run on people's own Cloudflare
-// accounts (see apps.ts). One sign-in covers every app:
-// - / explains Luvaflare, or lists, creates and updates installs of every app
+// accounts (see apps.ts):
+// - / shows off the apps, /<id> is an app's page and /install/<id> starts
+//   installing it
+// - /my-apps lists and updates installs of every app
 // - /connect and /oauth/callback sign in with Cloudflare
 // - POST /<id>/push/apns relays push notifications for the app's native app
 // - everything else is static files in public/ (each app's in public/<id>)

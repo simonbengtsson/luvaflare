@@ -1,8 +1,9 @@
 import { type App, apps, capitalize, findApp } from "./apps"
 import { createApi } from "./cloudflareApi"
 import type { Env } from "./env"
-import { getAccessToken, getCookie } from "./oauth"
+import { getCookie, getSession, type Session } from "./oauth"
 import { escape, page } from "./page"
+import { getMissingScopes } from "./permissions"
 import {
   type Bundle,
   getProvisionSteps,
@@ -11,17 +12,39 @@ import {
   provision,
 } from "./provision"
 
-// The hub's main page (/): signed out, what Luvaflare is and what signing in
-// allows. Signed in, the user's installs of every app across their Cloudflare
-// accounts with Open and Update, and a form to create one. Creating and
-// updating go through POST /api/installs, which streams each step as a line
-// of JSON so the page can show progress. A native app opens /?native=<id>,
-// which shows only that app and makes Open sign in to the app instead.
+// The hub's pages:
+// - / shows off the apps
+// - /<id> is an app's page with what it does, a screenshot and the Cloudflare
+//   services it uses
+// - /install/<id> signed out is the step before Cloudflare's consent page:
+//   the app and what it creates, then signing in for its permissions
+//   (/connect), which comes back here. Signed in, it's the form to create an
+//   install, keeping a name typed before signing in (?name).
+// - /my-apps lists the user's installs of every app across their
+//   Cloudflare accounts with Open and Update, and the apps to install. It
+//   signs in first, only to list installs.
+// Creating and updating go through POST /api/installs, which streams each
+// step as a line of JSON so the page can show progress. A native app opens
+// /?native=<id>, which shows only that app and makes Open sign in to the app
+// instead.
 
 // Matches isValidSlug
 const NAME_RULE =
   "Use up to 40 lowercase letters, numbers and dashes, starting and ending with a letter or number."
 const NATIVE_COOKIE = "luvaflare_native"
+const MY_APPS_LINK = `<a href="/my-apps">My apps</a>`
+// Where installScript shows the steps of creating or updating an install
+const PROGRESS = `<section id="progress" class="card" hidden>
+  <h2></h2>
+  <ol class="steps"></ol>
+  <div id="result" hidden>
+    <p class="hint"></p>
+    <div class="buttons"></div>
+  </div>
+</section>`
+const GITHUB_ICON = `<svg viewBox="0 0 16 16" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z"/></svg>`
+const APPLE_ICON = `<svg viewBox="0 0 16 16" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M11.182.008C11.148-.03 9.923.023 8.857 1.18c-1.066 1.156-.902 2.482-.878 2.516s1.52.087 2.475-1.258.762-2.391.728-2.43m3.314 11.733c-.048-.096-2.325-1.234-2.113-3.422s1.675-2.789 1.698-2.854-.597-.79-1.254-1.157a3.7 3.7 0 0 0-1.563-.434c-.108-.003-.483-.095-1.254.116-.508.139-1.653.589-1.968.607-.316.018-1.256-.522-2.267-.665-.647-.125-1.333.131-1.824.328-.49.196-1.422.754-2.074 2.237-.652 1.482-.311 3.83-.067 4.56s.625 1.924 1.273 2.796c.576.984 1.34 1.667 1.659 1.899s1.219.386 1.843.067c.502-.308 1.408-.485 1.766-.472.357.013 1.061.154 1.782.539.571.197 1.111.115 1.652-.105.541-.221 1.324-1.059 2.238-2.758q.52-1.185.473-1.282"/></svg>`
+const GOOGLE_PLAY_ICON = `<svg viewBox="0 0 16 16" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M14.222 9.374c1.037-.61 1.037-2.137 0-2.748L11.528 5.04 8.32 8l3.207 2.96zm-3.595 2.116L7.583 8.68 1.03 14.73c.201 1.029 1.36 1.61 2.303 1.055zM1 13.396V2.603L6.846 8zM1.03 1.27l6.553 6.05 3.044-2.81L3.333.215C2.39-.341 1.231.24 1.03 1.27"/></svg>`
 
 type Install = {
   app: App
@@ -32,13 +55,34 @@ type Install = {
   version: string | null
 }
 
+type Account = { id: string; name: string }
+
+type SignedIn = {
+  session: Session
+  accounts: Account[]
+  installs: Install[]
+  latestVersions: Record<string, string>
+}
+
 export async function handleInstancePages(
   request: Request,
   env: Env,
 ): Promise<Response | null> {
   const url = new URL(request.url)
-  if (url.pathname !== "/" && url.pathname !== "/api/installs") {
+  const [, first, second, ...rest] = url.pathname.replace(/\/$/, "").split("/")
+  const pageApp = second === undefined ? findApp(first) : undefined
+  const installApp = first === "install" && !rest.length ? findApp(second) : undefined
+  if (
+    !["/", "/my-apps", "/dashboard", "/api/installs"].includes(url.pathname) &&
+    !pageApp &&
+    !installApp
+  ) {
     return null
+  }
+
+  // The old address of My apps
+  if (url.pathname === "/dashboard") {
+    return new Response(null, { status: 301, headers: { location: `/my-apps${url.search}` } })
   }
 
   // Remember native mode through the Cloudflare sign-in
@@ -48,7 +92,7 @@ export async function handleInstancePages(
     return new Response(null, {
       status: 302,
       headers: {
-        location: "/",
+        location: appId ? `/install/${appId}` : "/",
         "set-cookie": `${NATIVE_COOKIE}=${appId}; Path=/; HttpOnly; Secure; SameSite=Lax`,
       },
     })
@@ -56,13 +100,7 @@ export async function handleInstancePages(
   const nativeApp = findApp(getCookie(request, NATIVE_COOKIE) ?? "")
   const shownApps = nativeApp?.nativeRedirect ? [nativeApp] : apps
 
-  const token = await getAccessToken(request, env)
-  if (!token) {
-    return url.pathname === "/"
-      ? signInPage(shownApps)
-      : Response.json({ error: "Signed out" }, { status: 401 })
-  }
-
+  const session = await getSession(request, env)
   const readBundleFile = (app: App, name: string) =>
     env.ASSETS.fetch(new Request(new URL(`/${app.id}/bundle/${name}`, request.url))).then(
       (response) => {
@@ -74,12 +112,19 @@ export async function handleInstancePages(
     )
 
   if (url.pathname === "/api/installs") {
+    if (!session) {
+      return Response.json({ error: "Signed out" }, { status: 401 })
+    }
     const { appId, accountId, name } = (await request.json()) as {
       appId: string
       accountId: string
       name: string
     }
     const app = findApp(appId)!
+    // The page signs in again for the app's scopes
+    if (getMissingScopes(app, session.scopes).length) {
+      return Response.json({ error: "Missing permissions" }, { status: 403 })
+    }
     const slug = name.trim().toLowerCase()
     if (!isValidSlug(slug)) {
       return Response.json({ error: NAME_RULE }, { status: 400 })
@@ -95,7 +140,7 @@ export async function handleInstancePages(
     void (async () => {
       const installUrl = await provision({
         app,
-        token,
+        token: session.token,
         accountId,
         slug,
         bundle,
@@ -114,118 +159,345 @@ export async function handleInstancePages(
     })
   }
 
-  const versions = Object.fromEntries(
-    await Promise.all(
+  if (pageApp) {
+    return appPage(pageApp)
+  }
+  if (url.pathname === "/") {
+    return landingPage(shownApps)
+  }
+  if (installApp && !session) {
+    return installPage(installApp)
+  }
+  if (!session) {
+    const query = new URLSearchParams({ next: url.pathname + url.search })
+    return new Response(null, { status: 302, headers: { location: `/connect?${query}` } })
+  }
+
+  const accounts = await createApi(session.token)<Account[]>("GET", "/accounts")
+  if (installApp) {
+    return createPage(installApp, session, accounts, url.searchParams.get("name") ?? "")
+  }
+  const [installs, versions] = await Promise.all([
+    Promise.all(accounts.map((account) => listInstalls(shownApps, session.token, account))),
+    Promise.all(
       shownApps.map(async (app) => [
         app.id,
         ((await readBundleFile(app, "version.json")) as { version: string }).version,
       ]),
     ),
+  ])
+  return myAppsPage(
+    shownApps,
+    { session, accounts, installs: installs.flat(), latestVersions: Object.fromEntries(versions) },
+    nativeApp,
   )
-  return listPage(shownApps, token, versions, nativeApp)
 }
 
-async function listPage(
-  shownApps: App[],
-  token: string,
-  latestVersions: Record<string, string>,
-  nativeApp: App | undefined,
-) {
-  const accounts = await createApi(token)<{ id: string; name: string }[]>(
-    "GET",
-    "/accounts",
-  )
-  const installs = (
-    await Promise.all(accounts.map((account) => listInstalls(shownApps, token, account)))
-  ).flat()
-
-  const rows = installs
-    .map((install) => {
-      const { app, slug } = install
-      const latestVersion = latestVersions[app.id]
-      const hasUpdate = install.version !== latestVersion
-      const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
-      // The address opens the install, like Open
-      const details = [
-        `${app.name} ${app.noun.singular}`,
-        install.url &&
-          `<a href="${escape(openHref(install.url, nativeRedirect))}">${escape(new URL(install.url).host)}</a>`,
-        escape(install.accountName),
-      ]
-        .filter(Boolean)
-        .join(" · ")
-      return `<li>
-        <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
-        <div class="info">
-          <strong>${escape(slug)}</strong>${
-            hasUpdate
-              ? ` <span class="badge" title="${escape(`${formatVersion(install.version ?? "unknown")} → ${formatVersion(latestVersion)}`)}">Update available</span>`
-              : ""
-          }
-          <small>${details}</small>
-        </div>
-        <div class="actions">
-          ${
-            hasUpdate
-              ? `<form data-install data-title="Updating ${escape(slug)}">
-                  <input type="hidden" name="appId" value="${app.id}">
-                  <input type="hidden" name="accountId" value="${install.accountId}">
-                  <input type="hidden" name="name" value="${escape(slug)}">
-                  <button type="submit" class="btn btn-sm btn-ghost">Update</button>
-                </form>`
-              : ""
-          }
-          ${
-            install.url
-              ? `<a class="btn btn-sm" href="${escape(openHref(install.url, nativeRedirect))}">${nativeRedirect ? "Open in the app" : "Open"}</a>`
-              : ""
-          }
-        </div>
-      </li>`
-    })
-    .join("")
-  const appOptions = shownApps
+// Shows off the apps, each linking to its page to install it from
+function landingPage(shownApps: App[]) {
+  const cards = shownApps
     .map(
-      (app) =>
-        `<option value="${app.id}">${escape(`${app.name}: ${app.description}`)}</option>`,
+      // The name's link covers the card, with the icon links on top of it
+      (app) => `<div class="app-card" style="--app: ${escape(app.color)}">
+        <div class="body">
+          <div class="head">
+            <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
+            <h3><a class="cover" href="/${app.id}">${escape(app.name)}</a></h3>
+            <div class="links">${cardLinks(app)}</div>
+          </div>
+          <p>${escape(app.description)}</p>
+          <ul class="chips">${app.features.map((feature) => `<li>${escape(feature.title)}</li>`).join("")}</ul>
+          <span class="more">Install ${escape(app.name)}</span>
+        </div>
+        <div class="peek"><img src="/${app.id}${app.screenshot.path}" alt="${escape(app.screenshot.alt)}" loading="lazy"></div>
+      </div>`,
     )
     .join("")
-  const accountOptions = accounts
-    .map((account) => `<option value="${account.id}">${escape(account.name)}</option>`)
-    .join("")
-  const createTitle = nativeApp
-    ? `Create ${nativeApp.noun.article} ${nativeApp.noun.singular}`
-    : "Create an app"
+  const tiles = (items: [string, string][], numbered = false) =>
+    items
+      .map(
+        ([title, text], index) =>
+          `<div class="tile">${numbered ? `<div class="num">${index + 1}</div>` : ""}<h3>${title}</h3><p>${text}</p></div>`,
+      )
+      .join("")
 
   return page(
-    "Your apps",
-    `<div id="main">${
-      installs.length
-        ? `<ul class="card list">${rows}</ul>`
-        : `<div class="card list"><p class="hint">Nothing installed yet in your Cloudflare accounts.</p></div>`
-    }
-    <form data-install data-title="Creating {name}" class="card">
-      <h2>${createTitle}</h2>
-      <label for="appId">App</label>
-      <select id="appId" name="appId">${appOptions}</select>
-      <label for="accountId">Cloudflare account</label>
-      <select id="accountId" name="accountId">${accountOptions}</select>
-      <label for="name">Name</label>
-      <input id="name" name="name" required placeholder="acme" maxlength="40" pattern="[a-z0-9]([a-z0-9\\-]*[a-z0-9])?" title="${NAME_RULE}" autocapitalize="none">
-      <p class="hint">Lowercase letters, numbers and dashes. Used in the web address and in the resource names in Cloudflare.</p>
-      <button type="submit" class="btn btn-primary">Create</button>
-    </form>
-    </div>
-    <section id="progress" class="card" hidden>
-      <h2></h2>
-      <ol class="steps"></ol>
-      <div id="result" hidden>
-        <p class="hint"></p>
-        <div class="buttons"></div>
-      </div>
+    "Luvaflare",
+    `<section class="hero">
+      <span class="eyebrow">Free, open source and set up in a minute</span>
+      <h1 class="display">Your team's apps, <span class="gradient-text">on your own Cloudflare account.</span></h1>
+      <p class="lead">Pick an app, sign in with Cloudflare and it's ready. Your data stays with you, and only your team can sign in.</p>
     </section>
-    <script>${installScript()}</script>`,
+    <section id="apps" class="showcase">${cards}</section>
+    <section class="teaser">
+      <div>
+        <p class="section-title">More to come</p>
+        <h2>Next up: a shared inbox for customer support</h2>
+        <p>Answer customer email together as a team, in the spirit of Help Scout. Free, open source and on your own Cloudflare account, like the rest.</p>
+      </div>
+      <span class="badge">Coming soon</span>
+    </section>
+    <section class="section">
+      <h2>Ready in a minute</h2>
+      <p class="lead">No servers to run and no config files to write.</p>
+      <div class="grid-3">${tiles(
+        [
+          ["Pick an app", "See what it does and which Cloudflare services it uses."],
+          ["Sign in with Cloudflare", "Luvaflare sets up what the app needs on your account for you."],
+          ["All done!", "Start using it right away. Everyone in your Cloudflare account can sign in."],
+        ],
+        true,
+      )}</div>
+    </section>
+    <section class="section">
+      <h2>Yours, all the way</h2>
+      <p class="lead">Luvaflare only sets things up. Everything runs and is stored with you.</p>
+      <div class="grid-4">${tiles([
+        ["Free to use", "Luvaflare and the apps cost nothing. You only pay Cloudflare for what your apps use."],
+        ["Your data stays yours", "Messages, repos and files live in your Cloudflare account. Luvaflare stores nothing."],
+        ["Only your team gets in", "Cloudflare Access lets people in your account sign in, and nobody else."],
+        ["Open source", "Every app's code is on GitHub. Fork it, change whatever you like and deploy your own version."],
+      ])}</div>
+    </section>`,
+    {
+      wide: true,
+      nav: MY_APPS_LINK,
+      colors: [shownApps[0].color, shownApps.at(-1)!.color],
+    },
   )
+}
+
+// GitHub, and the stores when the app has a native app
+function cardLinks(app: App) {
+  const link = (href: string, label: string, icon: string) =>
+    `<a href="${escape(href)}" aria-label="${escape(label)}" title="${escape(label)}">${icon}</a>`
+  return [
+    app.storeUrls && link(app.storeUrls.appStore, `${app.name} on the App Store`, APPLE_ICON),
+    app.storeUrls && link(app.storeUrls.googlePlay, `${app.name} on Google Play`, GOOGLE_PLAY_ICON),
+    link(app.sourceUrl, `${app.name} on GitHub`, GITHUB_ICON),
+  ]
+    .filter(Boolean)
+    .join("")
+}
+
+// What the app does, with Install going to its install page
+function appPage(app: App) {
+  const hero = `<section class="app-hero">
+      <div>
+        <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
+        <p class="app-name">${escape(app.name)}</p>
+        <h1 class="display">${escape(app.tagline)}</h1>
+        <p class="lead">${escape(app.description)} Free and open source, and only people in your Cloudflare account can sign in.</p>
+        <div class="buttons">
+          <a class="btn btn-primary btn-lg" href="/install/${app.id}">Install ${escape(app.name)}</a>
+          <a class="btn btn-lg" href="${escape(app.sourceUrl)}">${GITHUB_ICON}Source on GitHub</a>
+        </div>${
+          app.storeUrls
+            ? `<div class="buttons">
+              <a class="btn" href="${escape(app.storeUrls.appStore)}">${APPLE_ICON}App Store</a>
+              <a class="btn" href="${escape(app.storeUrls.googlePlay)}">${GOOGLE_PLAY_ICON}Google Play</a>
+            </div>`
+            : ""
+        }
+      </div>
+      <div class="shot"><img src="/${app.id}${app.screenshot.path}" alt="${escape(app.screenshot.alt)}"></div>
+    </section>`
+  const features = `<section class="section">
+      <h2>What you get</h2>
+      <div class="features">${app.features
+        .map(
+          (feature) =>
+            `<div class="tile"><div><h3>${escape(feature.title)}</h3><p>${escape(feature.description)}</p></div></div>`,
+        )
+        .join("")}</div>
+    </section>`
+  const runsOn = `<section class="section">
+      <h2>What it uses on Cloudflare</h2>
+      <p class="lead">Luvaflare creates these in your account. It's free: you only pay Cloudflare for what they use.</p>
+      <div class="grid-3">${getServices(app)
+        .map(
+          ([name, purpose]) =>
+            `<div class="tile"><h3>${name}</h3><p>${escape(purpose)}</p></div>`,
+        )
+        .join("")}</div>
+    </section>`
+  const openSource = `<section class="section">
+      <h2>Open source, yours to change</h2>
+      <p class="lead">${escape(app.name)}'s code is on GitHub. Fork it, change whatever you like and deploy your own version to your Cloudflare account.</p>
+      <div class="buttons"><a class="btn btn-lg" href="${escape(app.sourceUrl)}">${GITHUB_ICON}${escape(app.name)} on GitHub</a></div>
+    </section>`
+
+  return page(
+    app.name,
+    `${hero}${features}${runsOn}${openSource}`,
+    {
+      wide: true,
+      description: `${app.name}: ${app.description}`,
+      nav: `<a href="/">All apps</a>${MY_APPS_LINK}`,
+      colors: [app.color, app.color],
+      favicon: { path: `/${app.id}${app.favicon.path}`, type: app.favicon.type },
+    },
+  )
+}
+
+// The step before Cloudflare's consent page: what's installed where, and
+// that Cloudflare asks to approve it
+function installPage(app: App) {
+  return page(
+    `Install ${app.name}`,
+    `<section class="install-step card">
+      <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
+      <h1>Install ${escape(app.name)}</h1>
+      <p class="hint">${escape(app.description)}</p>
+      <p class="perms-title">Luvaflare creates in your Cloudflare account</p>
+      <ul class="steps perms">${getServices(app)
+        .map(
+          ([name, purpose]) =>
+            `<li><span>✓</span><div><div>${name}</div><small>${escape(purpose)}</small></div></li>`,
+        )
+        .join("")}</ul>
+      <div class="buttons"><a class="btn btn-primary btn-lg" href="/connect?app=${app.id}">Continue with Cloudflare</a></div>
+      <p class="hint">Cloudflare asks you to approve this. Free: you only pay Cloudflare for what ${escape(app.name)} uses. Already installed? <a href="/my-apps">Open My apps</a>.</p>
+    </section>`,
+    {
+      wide: true,
+      description: `Install ${app.name}: ${app.description}`,
+      nav: `<a href="/${app.id}">About ${escape(app.name)}</a>`,
+      colors: [app.color, app.color],
+      favicon: { path: `/${app.id}${app.favicon.path}`, type: app.favicon.type },
+    },
+  )
+}
+
+// The Cloudflare services an install uses, with what each is for
+function getServices(app: App) {
+  const names = { r2: "R2", d1: "D1", artifacts: "Artifacts" }
+  return [
+    ["Workers", `Runs ${app.name}'s server and web app.`],
+    ...(app.durableObjectsPurpose ? [["Durable Objects", app.durableObjectsPurpose]] : []),
+    ...app.resources.map((resource) => [names[resource.type], resource.purpose]),
+    ["Access", `Only people in your Cloudflare account can sign in to ${app.name}.`],
+  ]
+}
+
+// Every install of the shown apps, and the apps to install
+function myAppsPage(shownApps: App[], signedIn: SignedIn, nativeApp: App | undefined) {
+  const { installs } = signedIn
+  const appRows = shownApps
+    .map(
+      (app) => `<li>
+        <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
+        <div class="info">
+          <strong>${escape(app.name)}</strong>
+          <small>${escape(app.description)}</small>
+        </div>
+        <div class="actions"><a class="btn btn-sm" href="/install/${app.id}">Install</a></div>
+      </li>`,
+    )
+    .join("")
+
+  return page(
+    "My apps",
+    `<div id="main">
+      ${
+        installs.length
+          ? `<h2>Installs</h2>
+            <ul class="card list">${installs.map((install) => installRow(install, signedIn, nativeApp)).join("")}</ul>`
+          : ""
+      }
+      <h2>Apps</h2>
+      <ul class="card list">${appRows}</ul>
+    </div>
+    ${PROGRESS}
+    <script>${installScript(signedIn.session.scopes)}</script>`,
+    { nav: `<a href="/">All apps</a>` },
+  )
+}
+
+// The form to create an install of the app. Without the app's permissions,
+// creating signs in for them first and comes back with the name typed.
+function createPage(app: App, session: Session, accounts: Account[], name: string) {
+  const { noun } = app
+  const accountField =
+    accounts.length > 1
+      ? `<label for="accountId">Cloudflare account</label>
+        <select id="accountId" name="accountId">${accounts
+          .map((account) => `<option value="${account.id}">${escape(account.name)}</option>`)
+          .join("")}</select>`
+      : `<input type="hidden" name="accountId" value="${accounts[0].id}">`
+  const isCovered = getMissingScopes(app, session.scopes).length === 0
+
+  return page(
+    `Install ${app.name}`,
+    `<div id="main">
+      <form data-install data-create data-title="Creating {name}" class="card">
+        <h2>Create ${noun.article} ${escape(app.name)} ${noun.singular}</h2>
+        <p class="hint">${escape(app.description)}</p>
+        <input type="hidden" name="appId" value="${app.id}">
+        ${accountField}
+        <label for="name">Name</label>
+        <input id="name" name="name" required autofocus placeholder="acme" maxlength="40" pattern="[a-z0-9]([a-z0-9\\-]*[a-z0-9])?" title="${NAME_RULE}" value="${escape(name)}" autocapitalize="none" autocomplete="off" spellcheck="false">
+        <p class="hint">Lowercase letters, numbers and dashes. Used in the web address and in the resource names in Cloudflare.</p>
+        <button type="submit" class="btn btn-primary">${isCovered ? `Create ${noun.singular}` : "Continue with Cloudflare"}</button>
+      </form>
+    </div>
+    ${PROGRESS}
+    <script>${installScript(session.scopes)}</script>`,
+    {
+      description: `Install ${app.name}: ${app.description}`,
+      nav: `<a href="/${app.id}">About ${escape(app.name)}</a>${MY_APPS_LINK}`,
+      colors: [app.color, app.color],
+      favicon: { path: `/${app.id}${app.favicon.path}`, type: app.favicon.type },
+    },
+  )
+}
+
+// When the sign-in doesn't cover the app, Update signs in for it first
+function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undefined) {
+  const { app, slug } = install
+  const latestVersion = signedIn.latestVersions[app.id]
+  const hasUpdate = install.version !== latestVersion
+  const canUpdate = getMissingScopes(app, signedIn.session.scopes).length === 0
+  const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
+  // The address opens the install, like Open
+  const details = [
+    `${app.name} ${app.noun.singular}`,
+    install.url &&
+      `<a href="${escape(openHref(install.url, nativeRedirect))}">${escape(new URL(install.url).host)}</a>`,
+    escape(install.accountName),
+  ]
+    .filter(Boolean)
+    .join(" · ")
+  let update = ""
+  if (hasUpdate) {
+    update = canUpdate
+      ? `<form data-install data-title="Updating ${escape(slug)}">
+          <input type="hidden" name="appId" value="${app.id}">
+          <input type="hidden" name="accountId" value="${install.accountId}">
+          <input type="hidden" name="name" value="${escape(slug)}">
+          <button type="submit" class="btn btn-sm btn-ghost">Update</button>
+        </form>`
+      : `<a class="btn btn-sm btn-ghost" href="/connect?app=${app.id}&next=/my-apps" title="Cloudflare asks you to approve ${escape(app.name)}'s permissions first">Allow update</a>`
+  }
+  return `<li>
+    <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
+    <div class="info">
+      <strong>${escape(slug)}</strong>${
+        hasUpdate
+          ? ` <span class="badge" title="${escape(`${formatVersion(install.version ?? "unknown")} → ${formatVersion(latestVersion)}`)}">Update available</span>`
+          : ""
+      }
+      <small>${details}</small>
+    </div>
+    <div class="actions">
+      ${update}
+      ${
+        install.url
+          ? `<a class="btn btn-sm" href="${escape(openHref(install.url, nativeRedirect))}">${nativeRedirect ? "Open in the app" : "Open"}</a>`
+          : ""
+      }
+    </div>
+  </li>`
 }
 
 // The apps' workers in an account: named <id>-* and carrying the app's
@@ -233,7 +505,7 @@ async function listPage(
 async function listInstalls(
   shownApps: App[],
   token: string,
-  account: { id: string; name: string },
+  account: Account,
 ): Promise<Install[]> {
   const api = createApi(token)
   const base = `/accounts/${account.id}/workers`
@@ -272,62 +544,6 @@ async function listInstalls(
   return installs.filter((install) => install !== null)
 }
 
-// What Luvaflare is and what the sign-in allows, before sending the user to
-// Cloudflare's consent page (/connect). One sign-in covers every app, so it
-// lists what all of them need.
-function signInPage(shownApps: App[]) {
-  const resourceLabels = {
-    r2: "Create R2 buckets",
-    d1: "Create D1 databases",
-    artifacts: "Create Artifacts namespaces",
-  }
-  const permissions = [
-    ["Create and update Workers", "Runs each app's server and web app."],
-    ...Object.entries(resourceLabels).flatMap(([type, label]) => {
-      const purposes = apps.flatMap((app) =>
-        app.resources
-          .filter((resource) => resource.type === type)
-          .map((resource) => `${app.name}: ${resource.purpose}`),
-      )
-      return purposes.length ? [[label, purposes.join(" ")]] : []
-    }),
-    [
-      "Set up Cloudflare Access",
-      "Only members of your Cloudflare account can sign in to your apps.",
-    ],
-    ["Read your account details", "Lists your accounts and apps here."],
-  ]
-  const appItems = shownApps
-    .map(
-      (app) => `<li>
-        <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
-        <div class="info">
-          <strong>${escape(app.name)}</strong>
-          <small>${escape(app.description)}</small>
-        </div>
-      </li>`,
-    )
-    .join("")
-  return page(
-    "Luvaflare",
-    `<p class="hint lead">Apps you run on your own Cloudflare account. Sign in with Cloudflare, pick an app and a name, and it's set up in your account in a minute. Your data stays there, and only members of your account can sign in.</p>
-    <ul class="card list">${appItems}</ul>
-    <section class="card">
-      <h2>Sign in with Cloudflare</h2>
-      <p class="hint">To create an app or update one you already have.</p>
-      <p class="perms-title">Luvaflare will be able to</p>
-      <ul class="steps perms">${permissions
-        .map(
-          ([label, reason]) =>
-            `<li><span>✓</span><div><div>${label}</div><small>${escape(reason)}</small></div></li>`,
-        )
-        .join("")}</ul>
-      <div class="buttons"><a class="btn btn-primary" href="/connect">Sign in with Cloudflare</a></div>
-      <p class="hint">Cloudflare asks you to approve this. Luvaflare doesn't store your sign-in on its servers: it's kept in your browser for an hour.</p>
-    </section>`,
-  )
-}
-
 // Versions are the git commit of the bundle, with "-dirty.<content hash>"
 // for builds with uncommitted changes (see scripts/bundle.ts). The full
 // string is only for comparing.
@@ -346,11 +562,16 @@ function openHref(installUrl: string, nativeRedirect: string | undefined) {
 
 // Runs the install forms through /api/installs and shows each step as it
 // streams in: pending, running (spinner), done or failed
-function installScript() {
+function installScript(scopes: string[]) {
   const config = Object.fromEntries(
     apps.map((app) => [
       app.id,
-      { steps: getProvisionSteps(app), ready: `${capitalize(app.noun.singular)} ready` },
+      {
+        steps: getProvisionSteps(app),
+        ready: `${capitalize(app.noun.singular)} ready`,
+        // Whether the sign-in has the app's permissions
+        isCovered: getMissingScopes(app, scopes).length === 0,
+      },
     ]),
   )
   return `
@@ -364,6 +585,14 @@ let isRunning = false
 window.addEventListener("beforeunload", (event) => {
   if (isRunning) event.preventDefault()
 })
+// Signs in for the app and comes back, keeping the name typed so far
+function connect(form, data) {
+  const next = form.dataset.create !== undefined
+    ? "/install/" + data.appId + "?name=" + encodeURIComponent(data.name)
+    : "/my-apps"
+  location.href = "/connect?app=" + data.appId + "&next=" + encodeURIComponent(next)
+}
+
 for (const form of document.querySelectorAll("form[data-install]")) {
   form.addEventListener("submit", (event) => {
     event.preventDefault()
@@ -389,9 +618,11 @@ function button(label, className, onClick) {
 async function install(form) {
   const data = Object.fromEntries(new FormData(form))
   const app = APPS[data.appId]
+  if (!app.isCovered) return connect(form, data)
   main.hidden = true
   progress.hidden = false
   result.hidden = true
+  progress.scrollIntoView({ block: "nearest" })
   progress.querySelector("h2").textContent =
     form.dataset.title.replace("{name}", data.name.trim().toLowerCase()) + "…"
   list.replaceChildren(
@@ -412,10 +643,10 @@ async function install(form) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(data),
     })
-    if (response.status === 401) {
+    // The sign-in expired
+    if (response.status === 401 || response.status === 403) {
       isRunning = false
-      location.href = "/connect"
-      return
+      return connect(form, data)
     }
     if (!response.ok) throw new Error(String(response.status))
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -449,8 +680,8 @@ async function install(form) {
   result.querySelector(".hint").textContent = isReady
     ? "Members of your Cloudflare account sign in with Cloudflare."
     : "Fix the failed step if it says how, then try again. Every step can be rerun."
-  const back = button("Back to your apps", "btn")
-  back.href = "/"
+  const back = button("Back to My apps", "btn")
+  back.href = "/my-apps"
   if (isReady) {
     const open = button(done.label, "btn btn-primary")
     open.href = done.url

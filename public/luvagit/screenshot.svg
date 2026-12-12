@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="80 70 1440 860" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif">
+  <!-- Placeholder: replace with a real screenshot (and update screenshot in src/apps.ts) -->
+  <rect x="80" y="70" width="1440" height="860" fill="#ffffff"/>
+  <circle cx="122" cy="108" r="9" fill="#ff5f57"/>
+  <circle cx="152" cy="108" r="9" fill="#febc2e"/>
+  <circle cx="182" cy="108" r="9" fill="#28c840"/>
+  <text x="214" y="115" font-size="20" fill="#404040">Luvagit</text>
+  <line x1="80" y1="146" x2="1520" y2="146" stroke="#e5e5e5" stroke-width="2"/>
+
+  <!-- Sidebar -->
+  <rect x="80" y="146" width="320" height="784" fill="#fafafa"/>
+  <g font-size="22" fill="#171717">
+    <rect x="104" y="176" width="272" height="48" rx="10" fill="#ececec"/>
+    <text x="128" y="208">Repositories</text>
+    <text x="128" y="272">Team</text>
+    <text x="128" y="336">Access tokens</text>
+    <text x="128" y="400">Settings</text>
+  </g>
+
+  <!-- Main -->
+  <text x="448" y="222" font-size="36" font-weight="700" fill="#0a0a0a">Repositories</text>
+  <rect x="1300" y="186" width="180" height="50" rx="10" fill="#171717"/>
+  <text x="1390" y="219" font-size="20" font-weight="600" fill="#fafafa" text-anchor="middle">New repo</text>
+
+  <g font-size="24">
+    <rect x="448" y="270" width="1032" height="120" rx="14" fill="none" stroke="#e5e5e5" stroke-width="2"/>
+    <text x="480" y="318" font-weight="600" fill="#0a0a0a">website</text>
+    <text x="480" y="356" font-size="20" fill="#737373">Main site · Updated 2 hours ago</text>
+    <text x="1448" y="340" font-size="18" fill="#737373" text-anchor="end">main · 248 commits</text>
+
+    <rect x="448" y="410" width="1032" height="120" rx="14" fill="none" stroke="#e5e5e5" stroke-width="2"/>
+    <text x="480" y="458" font-weight="600" fill="#0a0a0a">api</text>
+    <text x="480" y="496" font-size="20" fill="#737373">Backend services · Updated yesterday</text>
+    <text x="1448" y="480" font-size="18" fill="#737373" text-anchor="end">main · 1,042 commits</text>
+
+    <rect x="448" y="550" width="1032" height="120" rx="14" fill="none" stroke="#e5e5e5" stroke-width="2"/>
+    <text x="480" y="598" font-weight="600" fill="#0a0a0a">design-system</text>
+    <text x="480" y="636" font-size="20" fill="#737373">Shared components · Updated 3 days ago</text>
+    <text x="1448" y="620" font-size="18" fill="#737373" text-anchor="end">main · 96 commits</text>
+  </g>
+
+  <!-- Clone box, like the app shows it -->
+  <rect x="448" y="710" width="1032" height="150" rx="14" fill="#fafafa" stroke="#e5e5e5" stroke-width="2"/>
+  <text x="480" y="756" font-size="22" font-weight="600" fill="#0a0a0a">Clone with HTTPS</text>
+  <rect x="480" y="778" width="836" height="52" rx="10" fill="#ffffff" stroke="#e5e5e5" stroke-width="2"/>
+  <text x="500" y="811" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" fill="#404040">https://luvagit-acme.example.workers.dev/website.git</text>
+  <rect x="1332" y="778" width="116" height="52" rx="10" fill="#ffffff" stroke="#e5e5e5" stroke-width="2"/>
+  <text x="1390" y="811" font-size="20" font-weight="600" fill="#171717" text-anchor="middle">Copy</text>
+</svg>

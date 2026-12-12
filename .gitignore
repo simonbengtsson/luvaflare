@@ -6,3 +6,4 @@ node_modules
 
 # Built by scripts/bundle.ts
 /public/*/bundle
+.cloudflare

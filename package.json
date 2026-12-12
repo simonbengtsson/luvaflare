@@ -3,15 +3,17 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev -e dev --port 8787",
+    "dev": "cf dev",
     "bundle": "bun scripts/bundle.ts",
-    "deploy": "bun scripts/bundle.ts && wrangler deploy",
-    "check": "tsc --noEmit && tsc --noEmit -p scripts",
-    "types": "wrangler types --include-env=false"
+    "deploy": "bun scripts/bundle.ts && cf deploy",
+    "check": "cf workers types -q && tsc --noEmit && tsc --noEmit -p scripts",
+    "types": "cf workers types"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.3",
     "bun-types": "^1.4.5",
+    "cf": "^1.1.0",
     "typescript": "^7.0.2",
-    "wrangler": "4.173.0"
+    "vite": "^8.4.2"
   }
 }

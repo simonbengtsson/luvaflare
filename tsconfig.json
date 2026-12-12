@@ -7,7 +7,7 @@
     "module": "esnext",
     "moduleResolution": "bundler",
     "types": [
-      "./worker-configuration.d.ts"
+      "./.cloudflare/types/index.d.ts"
     ],
     "strict": true,
     "noEmit": true,
@@ -16,6 +16,6 @@
   },
   "include": [
     "src",
-    "worker-configuration.d.ts"
+    ".cloudflare/types"
   ]
 }
