@@ -245,7 +245,7 @@ function landingPage(shownApps: App[]) {
       <div class="grid-3">${tiles(
         [
           ["Pick an app", "See what it does and which Cloudflare services it uses."],
-          ["Sign in with Cloudflare", "Luvaflare sets up what the app needs on your account for you."],
+          ["Sign in with Cloudflare", "Or create a free account. Luvaflare sets up what the app needs on your account for you."],
           ["All done!", "Start using it right away. Everyone in your Cloudflare account can sign in."],
         ],
         true,
@@ -382,6 +382,7 @@ function installPage(app: App) {
         .join("")}</ul>
       <div class="buttons"><a class="btn btn-primary btn-lg" href="/connect?app=${app.id}">Continue with Cloudflare</a></div>
       <p class="hint">Cloudflare asks you to approve this. Free: you only pay Cloudflare for what ${escape(app.name)} uses. Already installed? <a href="/my-apps">Open My apps</a>.</p>
+      <p class="hint">No Cloudflare account? <a href="https://dash.cloudflare.com/sign-up">Create one for free</a>, then come back here. New accounts are asked for a payment method to turn on ${app.resources.some((resource) => resource.type === "r2") ? "R2 and Zero Trust" : "Zero Trust"}, even though their free tiers cost nothing.</p>
     </section>`,
     {
       wide: true,
@@ -624,11 +625,19 @@ for (const form of document.querySelectorAll("form[data-install]")) {
   })
 }
 
-function setStep(item, status, detail) {
+function setStep(item, status, detail, url) {
   item.className = status
   item.querySelector("span").textContent =
     status === "done" ? "✓" : status === "failed" ? "✕" : ""
-  item.querySelector("small").textContent = detail || ""
+  const small = item.querySelector("small")
+  small.textContent = detail || ""
+  if (url) {
+    const link = document.createElement("a")
+    link.href = url
+    link.target = "_blank"
+    link.textContent = "Open the Cloudflare dashboard"
+    small.append(" ", link)
+  }
 }
 
 function button(label, className, onClick) {
@@ -684,7 +693,7 @@ async function install(form) {
       for (const line of lines.filter(Boolean)) {
         const event = JSON.parse(line)
         if (event.type === "step") {
-          setStep(list.children[app.steps.indexOf(event.label)], event.status, event.detail)
+          setStep(list.children[app.steps.indexOf(event.label)], event.status, event.detail, event.url)
         } else {
           done = event
         }

@@ -53,11 +53,21 @@ export type ProvisionStep = {
   label: string
   status: "running" | "done" | "failed"
   detail?: string
+  // Where in the Cloudflare dashboard to fix a failure
+  url?: string
 }
 
-// A failure the user can fix, shown on the page. Other errors only show a
-// generic message (the real one goes to the worker logs).
-export class ProvisionError extends Error {}
+// A failure the user can fix, shown on the page with a link to fix it in the
+// dashboard. Other errors only show a generic message (the real one goes to
+// the worker logs).
+export class ProvisionError extends Error {
+  constructor(
+    message: string,
+    public url?: string,
+  ) {
+    super(message)
+  }
+}
 
 export function isValidSlug(slug: string) {
   return /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(slug)
@@ -95,10 +105,9 @@ export async function provision(options: {
       onStep({
         label,
         status: "failed",
-        detail:
-          error instanceof ProvisionError
-            ? error.message
-            : "Something went wrong. Try again, every step can be rerun.",
+        ...(error instanceof ProvisionError
+          ? { detail: error.message, url: error.url }
+          : { detail: "Something went wrong. Try again, every step can be rerun." }),
       })
       return false
     }
@@ -135,7 +144,7 @@ export async function provision(options: {
   const resourceBindings: object[] = []
   for (const resource of app.resources) {
     const isCreated = await step(RESOURCE_STEPS[resource.type], async () => {
-      const { binding, detail } = await createResource(api, account, scriptName, resource)
+      const { binding, detail } = await createResource(api, accountId, scriptName, resource)
       resourceBindings.push(binding)
       return detail
     })
@@ -192,6 +201,7 @@ export async function provision(options: {
     ).catch(() => {
       throw new ProvisionError(
         "This account has no workers.dev subdomain yet. Open Workers & Pages in the Cloudflare dashboard once to create it, then try again.",
+        `https://dash.cloudflare.com/${accountId}/workers-and-pages`,
       )
     })
     hostname = `${scriptName}.${subdomain}.workers.dev`
@@ -281,16 +291,24 @@ export async function provision(options: {
 // Creates the resource unless it exists, and returns its worker binding
 async function createResource(
   api: Api,
-  account: string,
+  accountId: string,
   name: string,
   resource: Resource,
 ): Promise<{ binding: object; detail: string }> {
+  const account = `/accounts/${accountId}`
   if (resource.type === "r2") {
     const binding = { type: "r2_bucket", name: resource.binding, bucket_name: name }
+    // Fails until R2 is turned on in the dashboard, which new accounts haven't
     const { buckets } = await api<{ buckets: { name: string }[] }>(
       "GET",
       `${account}/r2/buckets?name_contains=${name}`,
-    )
+    ).catch((error) => {
+      console.error("Listing R2 buckets failed", error)
+      throw new ProvisionError(
+        "R2 isn't turned on for this account. Open R2 in the Cloudflare dashboard and turn it on (Cloudflare asks for a payment method, but the free tier costs nothing), then try again.",
+        `https://dash.cloudflare.com/${accountId}/r2/overview`,
+      )
+    })
     if (buckets.some((bucket) => bucket.name === name)) {
       return { binding, detail: `${name} already exists` }
     }
@@ -346,7 +364,8 @@ async function setUpAccess(api: Api, app: App, accountId: string, hostname: stri
       }).catch((error) => {
         console.error("Creating the Zero Trust organization failed", error)
         throw new ProvisionError(
-          "This account has no Zero Trust organization and creating one failed. Open Zero Trust in the Cloudflare dashboard once to set it up, then try again.",
+          "This account has no Zero Trust organization and creating one failed. Open Zero Trust in the Cloudflare dashboard and pick the free plan (Cloudflare asks for a payment method, but it costs nothing), then try again.",
+          `https://one.dash.cloudflare.com/${accountId}`,
         )
       })
     ).auth_domain
