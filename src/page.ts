@@ -228,6 +228,9 @@ export function page(
       .tile { padding: 24px; border-radius: 16px; border: 1px solid hsl(var(--border)); background: hsl(var(--card) / 0.7); }
       .tile h3 { margin: 0 0 6px; font-size: 18px; letter-spacing: -0.01em; }
       .tile p { margin: 0; font-size: 16px; color: hsl(var(--muted-foreground)); }
+      .why { display: grid; gap: 28px; max-width: 680px; margin: 0 auto; }
+      .why h3 { margin: 0 0 6px; font-size: 20px; letter-spacing: -0.01em; }
+      .why p { margin: 0; font-size: 17px; line-height: 1.6; color: hsl(var(--muted-foreground)); text-wrap: pretty; }
       .tile .num {
         display: grid; place-items: center; width: 36px; height: 36px; margin-bottom: 16px;
         border-radius: 10px; font-weight: 700;
