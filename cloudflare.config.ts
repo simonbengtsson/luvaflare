@@ -5,6 +5,8 @@ import { bindings, defineConfig } from "cf/config"
 // first. Secrets: LUVAFLARE_CLIENT_SECRET (the OAuth client), and
 // APNS_KEY_ID, APNS_TEAM_ID and APNS_PRIVATE_KEY for the push relay.
 export default defineConfig((ctx) => ({
+  // flown
+  accountId: "6dcc47e5934e6a1385d53962b267ae85",
   worker: {
     name: "luvaflare",
     entrypoint: "./src/index.ts",
