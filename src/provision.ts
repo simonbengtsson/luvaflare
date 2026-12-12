@@ -69,6 +69,29 @@ export class ProvisionError extends Error {
   }
 }
 
+// Retried with new names in case one is taken
+async function createSubdomain(api: Api, account: string) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await api<{ subdomain: string }>("PUT", `${account}/workers/subdomain`, {
+        subdomain: getSubdomainName(),
+      })
+    } catch (error) {
+      if (attempt === 5) {
+        throw error
+      }
+    }
+  }
+}
+
+// E.g. sunny-otter-482. Subdomains are global, so the number keeps it free.
+function getSubdomainName() {
+  const adjectives = ["sunny", "cozy", "brave", "happy", "lucky", "jolly", "swift", "witty", "mellow", "bouncy", "fuzzy", "snappy"]
+  const nouns = ["otter", "panda", "falcon", "walrus", "badger", "puffin", "lemur", "koala", "gecko", "narwhal", "moose", "yak"]
+  const pick = (words: string[]) => words[Math.floor(Math.random() * words.length)]
+  return `${pick(adjectives)}-${pick(nouns)}-${Math.floor(Math.random() * 900) + 100}`
+}
+
 export function isValidSlug(slug: string) {
   return /^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$/.test(slug)
 }
@@ -195,17 +218,16 @@ export async function provision(options: {
 
   let hostname = ""
   const hasHostname = await step("Find workers.dev address", async () => {
-    const { subdomain } = await api<{ subdomain: string }>(
+    // New accounts have none until Workers & Pages is opened in the dashboard,
+    // so create one. Made up rather than from the account name, which is often
+    // the owner's email.
+    const existing = await api<{ subdomain: string }>(
       "GET",
       `${account}/workers/subdomain`,
-    ).catch(() => {
-      throw new ProvisionError(
-        "This account has no workers.dev subdomain yet. Open Workers & Pages in the Cloudflare dashboard once to create it, then try again.",
-        `https://dash.cloudflare.com/${accountId}/workers-and-pages`,
-      )
-    })
+    ).catch(() => null)
+    const { subdomain } = existing ?? (await createSubdomain(api, account))
     hostname = `${scriptName}.${subdomain}.workers.dev`
-    return hostname
+    return existing ? hostname : `${hostname} (created ${subdomain}.workers.dev)`
   })
   if (!hasHostname) {
     return null
