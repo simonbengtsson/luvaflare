@@ -12,6 +12,8 @@ const BASE_SCOPES = [
   "workers-scripts.admin",
   "access.write",
   "access-acct.write",
+  // The account's member directory (see members.ts)
+  "workers-kv-storage.write",
   "offline_access",
 ]
 const RESOURCE_SCOPES: Record<Resource["type"], string> = {

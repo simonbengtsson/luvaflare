@@ -16,6 +16,10 @@ export type Resource = {
   binding: string
   // Shown on the sign-in page, e.g. "Stores files people share in the workspace."
   purpose: string
+  // When it can't be created (e.g. R2 isn't turned on yet), the install goes
+  // ahead without it and the app turns this feature off. My apps then offers
+  // to set it up.
+  optional?: { feature: string }
 }
 
 export type App = {
@@ -80,6 +84,7 @@ export const apps: App[] = [
         type: "r2",
         binding: "MAIN_BUCKET",
         purpose: "Stores files people share in the workspace.",
+        optional: { feature: "attachments" },
       },
     ],
     durableObjectsPurpose: "Stores messages and sends them in real time.",

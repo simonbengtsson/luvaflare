@@ -1,10 +1,11 @@
-import type { App, Resource } from "./apps"
+import { type App, type Resource, capitalize } from "./apps"
 import { type Api, createApi } from "./cloudflareApi"
 
 // Creates (or updates) an install of an app on a user's Cloudflare account
 // with their OAuth token: the app's resources (R2 bucket, D1 database,
 // Artifacts namespace), the web app as static assets, a Cloudflare Access app
-// that only lets members of the account in, the worker with its Durable
+// that only lets the account's members in (see setUpAccess), the account's
+// member directory (see README.md), the worker with its Durable
 // Objects, and a workers.dev address. Every step can be rerun, so a failed
 // attempt can simply be retried. The address is enabled last, so an install
 // is never reachable without Access.
@@ -42,8 +43,10 @@ export function getProvisionSteps(app: App) {
     ...app.resources.map((resource) => RESOURCE_STEPS[resource.type]),
     "Upload web app",
     "Find workers.dev address",
+    "Set up shared app data",
     "Set up Cloudflare Access",
     "Upload worker",
+    `Register ${app.noun.singular}`,
     "Enable workers.dev address",
     `Wait for the ${app.noun.singular} to start`,
   ]
@@ -51,7 +54,8 @@ export function getProvisionSteps(app: App) {
 
 export type ProvisionStep = {
   label: string
-  status: "running" | "done" | "failed"
+  // Skipped: an optional resource that couldn't be created
+  status: "running" | "done" | "failed" | "skipped"
   detail?: string
   // Where in the Cloudflare dashboard to fix a failure
   url?: string
@@ -118,13 +122,28 @@ export async function provision(options: {
   const versionBinding = getVersionBinding(app)
   let installUrl: string | null = null
 
-  const step = async (label: string, run: () => Promise<string>) => {
+  const step = async (
+    label: string,
+    run: () => Promise<string>,
+    optional?: Resource["optional"],
+  ) => {
     onStep({ label, status: "running" })
     try {
       onStep({ label, status: "done", detail: await run() })
       return true
     } catch (error) {
       console.error(`Provisioning step failed: ${label}`, error)
+      if (optional) {
+        const reason =
+          error instanceof ProvisionError ? error.message : "Couldn't create it."
+        onStep({
+          label,
+          status: "skipped",
+          detail: `${reason} ${capitalize(optional.feature)} stay off until then, set them up from My apps.`,
+          url: error instanceof ProvisionError ? error.url : undefined,
+        })
+        return true
+      }
       onStep({
         label,
         status: "failed",
@@ -137,6 +156,7 @@ export async function provision(options: {
   }
 
   let migrationTag: string | null = null
+  let existingBindings: string[] = []
   const canInstall = await step("Check name", async () => {
     const scripts = await api<{ id: string; migration_tag?: string }[]>(
       "GET",
@@ -158,6 +178,7 @@ export async function provision(options: {
       )
     }
     migrationTag = existing.migration_tag ?? null
+    existingBindings = settings.bindings.map((binding) => binding.name)
     return `Updating existing ${noun} ${scriptName}`
   })
   if (!canInstall) {
@@ -165,12 +186,19 @@ export async function provision(options: {
   }
 
   const resourceBindings: object[] = []
+  const createdResources: Resource[] = []
   for (const resource of app.resources) {
-    const isCreated = await step(RESOURCE_STEPS[resource.type], async () => {
-      const { binding, detail } = await createResource(api, accountId, scriptName, resource)
-      resourceBindings.push(binding)
-      return detail
-    })
+    const isCreated = await step(
+      RESOURCE_STEPS[resource.type],
+      async () => {
+        const { binding, detail } = await createResource(api, accountId, scriptName, resource)
+        resourceBindings.push(binding)
+        createdResources.push(resource)
+        return detail
+      },
+      // Never drop a resource an install already has, e.g. on a passing error
+      existingBindings.includes(resource.binding) ? undefined : resource.optional,
+    )
     if (!isCreated) {
       return null
     }
@@ -233,10 +261,24 @@ export async function provision(options: {
     return null
   }
 
+  let directoryId = ""
+  const hasDirectory = await step("Set up shared app data", async () => {
+    const existing = await findDirectory(api, accountId)
+    directoryId =
+      existing ??
+      (await api<{ id: string }>("POST", `${account}/storage/kv/namespaces`, {
+        title: DIRECTORY_NAME,
+      })).id
+    return existing ? `${DIRECTORY_NAME} already exists` : `Created ${DIRECTORY_NAME}`
+  })
+  if (!hasDirectory) {
+    return null
+  }
+
   let access: { aud: string; jwksUrl: string } | null = null
   const hasAccess = await step("Set up Cloudflare Access", async () => {
     access = await setUpAccess(api, app, accountId, hostname)
-    return `Members of this Cloudflare account can sign in (${access.jwksUrl.split("/")[2]})`
+    return `People on the Members page can sign in with their email (${access.jwksUrl.split("/")[2]})`
   })
   if (!hasAccess) {
     return null
@@ -257,9 +299,12 @@ export async function provision(options: {
             class_name: durableObject.className,
           })),
           ...resourceBindings,
+          { type: "kv_namespace", name: "LUVAFLARE_DIRECTORY", namespace_id: directoryId },
           { type: "plain_text", name: versionBinding, text: bundle.version },
           { type: "plain_text", name: "CF_ACCESS_AUD", text: access!.aud },
           { type: "plain_text", name: "CF_ACCESS_JWKS_URL", text: access!.jwksUrl },
+          // Lets the app link to the hub's /members?account=<id>
+          { type: "plain_text", name: "CF_ACCOUNT_ID", text: accountId },
         ],
         assets: { jwt: assetsJwt, config: bundle.assetsConfig },
         migrations: getPendingMigrations(bundle.migrations, migrationTag),
@@ -274,6 +319,24 @@ export async function provision(options: {
     return `Uploaded version ${bundle.version}`
   })
   if (!uploaded) {
+    return null
+  }
+
+  // Lists the install for My apps and the account's other apps. After the
+  // upload, so a failed update doesn't record the new version.
+  const isRegistered = await step(`Register ${noun}`, async () => {
+    const metadata: InstallEntry = {
+      app: app.id,
+      slug,
+      url: `https://${hostname}`,
+      version: bundle.version,
+      missingFeatures: getMissingFeatures(app, createdResources),
+      updatedAt: new Date().toISOString(),
+    }
+    await putDirectoryKey(api, accountId, directoryId, `installs/${scriptName}`, "", metadata)
+    return `Listed in My apps as ${scriptName}`
+  })
+  if (!isRegistered) {
     return null
   }
 
@@ -327,7 +390,7 @@ async function createResource(
     ).catch((error) => {
       console.error("Listing R2 buckets failed", error)
       throw new ProvisionError(
-        "R2 isn't turned on for this account. Open R2 in the Cloudflare dashboard and turn it on (Cloudflare asks for a payment method, but the free tier costs nothing), then try again.",
+        "R2 isn't turned on for this account. Open R2 in the Cloudflare dashboard and turn it on (Cloudflare asks for a payment method, but the free tier costs nothing).",
         `https://dash.cloudflare.com/${accountId}/r2/overview`,
       )
     })
@@ -366,10 +429,10 @@ async function createResource(
   return { binding, detail: `Created ${name}` }
 }
 
-// Makes sure the account has a Zero Trust organization and the Cloudflare
-// identity provider, then creates (or reuses) an Access app for the install
-// that only allows members of this account. Returns what the worker needs to
-// verify Access JWTs.
+// Makes sure the account has a Zero Trust organization, email sign-in and the
+// members policy (see below) with the user in it, then creates or
+// updates the install's Access app to only let members in. Returns what the
+// worker needs to verify Access JWTs.
 async function setUpAccess(api: Api, app: App, accountId: string, hostname: string) {
   const account = `/accounts/${accountId}`
 
@@ -392,19 +455,28 @@ async function setUpAccess(api: Api, app: App, accountId: string, hostname: stri
       })
     ).auth_domain
 
-  // Cloudflare as identity provider is required for the account member rule.
-  // New Zero Trust organizations get it automatically.
+  // Members sign in with a code sent to their email, so they need no
+  // Cloudflare account
   const identityProviders = await api<{ id: string; type: string }[]>(
     "GET",
     `${account}/access/identity_providers`,
   )
-  const cloudflareProvider =
-    identityProviders.find((provider) => provider.type === "cloudflare") ??
+  const pinProvider =
+    identityProviders.find((provider) => provider.type === "onetimepin") ??
     (await api<{ id: string }>("POST", `${account}/access/identity_providers`, {
-      name: "Cloudflare",
-      type: "cloudflare",
-      config: { restrict_to_account_members: true },
+      name: "One-time PIN",
+      type: "onetimepin",
+      config: {},
     }))
+
+  // Whoever installs or updates is a member, so they can always sign in. A
+  // new policy starts with the account's members, which also keeps older
+  // installs open to them. Only then, so people removed later stay removed.
+  const email = (await api<{ email: string }>("GET", "/user")).email.toLowerCase()
+  const policy = await getMembersPolicy(api, accountId)
+  const members = policy ? getMembers(policy) : await getAccountMemberEmails(api, accountId)
+  // Saved even when unchanged, which also brings the directory up to date
+  const policyId = await saveMembers(api, accountId, policy, [...new Set([...members, email])])
 
   const publicPaths = app.publicPaths ?? []
   const settings = {
@@ -426,47 +498,145 @@ async function setUpAccess(api: Api, app: App, accountId: string, hostname: stri
         }
       : {}),
     session_duration: "720h",
-    allowed_idps: [cloudflareProvider.id],
+    allowed_idps: [pinProvider.id],
     auto_redirect_to_identity: true,
     app_launcher_visible: false,
+    policies: [policyId],
   }
-  type AccessApp = {
-    id: string
-    domain: string
-    aud: string
-    destinations?: { overrides?: unknown[] }[]
-    policies: { id: string }[]
-  }
-  const accessApps = await api<AccessApp[]>("GET", `${account}/access/apps`)
+  const accessApps = await api<{ id: string; domain: string }[]>("GET", `${account}/access/apps`)
   const existing = accessApps.find((accessApp) => accessApp.domain === hostname)
-  // Installs created before the app had public paths get them on update
-  if (
-    existing &&
-    publicPaths.length &&
-    !existing.destinations?.some((destination) => destination.overrides?.length)
-  ) {
-    await api("PUT", `${account}/access/apps/${existing.id}`, {
-      ...settings,
-      policies: existing.policies.map((policy) => policy.id),
-    })
-  }
-  const accessApp =
-    existing ??
-    (await api<{ aud: string }>("POST", `${account}/access/apps`, {
-      ...settings,
-      policies: [
-        {
-          name: "Members of this Cloudflare account",
-          decision: "allow",
-          include: [{ cloudflare_account_member: { account_id: accountId } }],
-        },
-      ],
-    }))
+  // Updating also moves older installs (account member rule, Cloudflare
+  // sign-in, no public paths) to the current settings
+  const accessApp = await api<{ aud: string }>(
+    existing ? "PUT" : "POST",
+    existing ? `${account}/access/apps/${existing.id}` : `${account}/access/apps`,
+    settings,
+  )
 
   return {
     aud: accessApp.aud,
     jwksUrl: `https://${authDomain}/cdn-cgi/access/certs`,
   }
+}
+
+// The members policy: who can sign in to the account's installs (see
+// members.ts)
+const POLICY_NAME = "Luvaflare members"
+
+type Rule = { email?: { email: string }; email_domain?: { domain: string } }
+type Policy = { id: string; name: string; include: Rule[] }
+
+export async function getMembersPolicy(api: Api, accountId: string) {
+  const policies = await api<Policy[]>("GET", `/accounts/${accountId}/access/policies`)
+  return policies.find((policy) => policy.name === POLICY_NAME) ?? null
+}
+
+// Emails, and "@example.com" for everyone with an email there
+export function getMembers(policy: Policy | null) {
+  return (
+    policy?.include.flatMap((rule) =>
+      rule.email ? [rule.email.email] : rule.email_domain ? [`@${rule.email_domain.domain}`] : [],
+    ) ?? []
+  )
+}
+
+// Creates the policy or replaces its members, keeping other rules added in
+// the dashboard. Returns the policy's id.
+export async function saveMembers(
+  api: Api,
+  accountId: string,
+  policy: Policy | null,
+  members: string[],
+) {
+  const path = `/accounts/${accountId}/access/policies`
+  const body = {
+    name: POLICY_NAME,
+    decision: "allow",
+    include: [
+      ...(policy?.include.filter((rule) => !rule.email && !rule.email_domain) ?? []),
+      ...members.map((member) =>
+        member.startsWith("@")
+          ? { email_domain: { domain: member.slice(1) } }
+          : { email: { email: member } },
+      ),
+    ],
+  }
+  const saved = await api<{ id: string }>(
+    policy ? "PUT" : "POST",
+    policy ? `${path}/${policy.id}` : path,
+    body,
+  )
+  // Mirrored for the apps, which can't read the policy (see README.md).
+  // Before the first install there's no directory yet.
+  const directoryId = await findDirectory(api, accountId)
+  if (directoryId) {
+    const access = {
+      emails: members.filter((member) => !member.startsWith("@")),
+      domains: members.filter((member) => member.startsWith("@")).map((domain) => domain.slice(1)),
+      updatedAt: new Date().toISOString(),
+    }
+    await putDirectoryKey(api, accountId, directoryId, "access", JSON.stringify(access), {})
+  }
+  return saved.id
+}
+
+// An install's key in the directory, installs/<app id>-<slug> (see README.md)
+export type InstallEntry = {
+  app: string
+  slug: string
+  url: string
+  version: string
+  // Features of optional resources the install doesn't have yet
+  missingFeatures: string[]
+  updatedAt: string
+}
+
+export function getMissingFeatures(app: App, resources: Resource[]) {
+  return app.resources
+    .filter((resource) => resource.optional && !resources.includes(resource))
+    .map((resource) => resource.optional!.feature)
+}
+
+async function putDirectoryKey(
+  api: Api,
+  accountId: string,
+  directoryId: string,
+  key: string,
+  value: string,
+  metadata: object,
+) {
+  const form = new FormData()
+  form.append("value", value)
+  form.append("metadata", JSON.stringify(metadata))
+  await api(
+    "PUT",
+    `/accounts/${accountId}/storage/kv/namespaces/${directoryId}/values/${encodeURIComponent(key)}`,
+    form,
+  )
+}
+
+// One KV namespace per account, bound to every install as LUVAFLARE_DIRECTORY
+const DIRECTORY_NAME = "luvaflare-directory"
+
+export async function findDirectory(api: Api, accountId: string) {
+  const namespaces = await api<{ id: string; title: string }[]>(
+    "GET",
+    `/accounts/${accountId}/storage/kv/namespaces?per_page=100`,
+  )
+  return namespaces.find((namespace) => namespace.title === DIRECTORY_NAME)?.id ?? null
+}
+
+// Without them when the token can't list members, since the user is added
+// anyway
+async function getAccountMemberEmails(api: Api, accountId: string) {
+  const members = await api<{ user: { email: string } }[]>(
+    "GET",
+    `/accounts/${accountId}/members?status=accepted&per_page=50`,
+  ).catch((error) => {
+    console.error("Listing account members failed", error)
+    return []
+  })
+  return members.map((member) => member.user.email.toLowerCase())
 }
 
 // Sends the migrations after the deployed tag, as one step from that tag

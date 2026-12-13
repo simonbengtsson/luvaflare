@@ -1,16 +1,20 @@
 import { type App, apps, capitalize, findApp } from "./apps"
-import { createApi } from "./cloudflareApi"
+import { type Api, createApi } from "./cloudflareApi"
 import type { Env } from "./env"
 import { getCookie, getSession, type Session } from "./oauth"
 import { escape, page } from "./page"
 import { getMissingScopes } from "./permissions"
 import {
   type Bundle,
+  findDirectory,
+  getMissingFeatures,
   getProvisionSteps,
+  type InstallEntry,
   getVersionBinding,
   isValidSlug,
   provision,
 } from "./provision"
+import { getUninstallSteps, uninstall } from "./uninstall"
 
 // The hub's pages:
 // - / shows off the apps
@@ -21,10 +25,11 @@ import {
 //   (/connect), which comes back here. Signed in, it's the form to create an
 //   install, keeping a name typed before signing in (?name).
 // - /my-apps lists the user's installs of every app across their
-//   Cloudflare accounts with Open and Update, and the apps to install. It
-//   signs in first, only to list installs.
-// Creating and updating go through POST /api/installs, which streams each
-// step as a line of JSON so the page can show progress. A native app opens
+//   Cloudflare accounts with Open, Update, Check and repair (reruns the
+//   install) and Uninstall, and the apps to install. It signs in first, only
+//   to list installs.
+// Creating, updating and uninstalling go through POST /api/installs, which
+// streams each step as a line of JSON so the page can show progress. A native app opens
 // /?native=<id>, which shows only that app and makes Open sign in to the app
 // instead.
 
@@ -55,6 +60,8 @@ type Install = {
   slug: string
   url: string | null
   version: string | null
+  // Features of optional resources the install doesn't have yet
+  missingFeatures: string[]
 }
 
 type Account = { id: string; name: string }
@@ -117,10 +124,11 @@ export async function handleInstancePages(
     if (!session) {
       return Response.json({ error: "Signed out" }, { status: 401 })
     }
-    const { appId, accountId, name } = (await request.json()) as {
+    const { appId, accountId, name, isUninstall } = (await request.json()) as {
       appId: string
       accountId: string
       name: string
+      isUninstall?: boolean
     }
     const app = findApp(appId)!
     // The page signs in again for the app's scopes
@@ -131,7 +139,7 @@ export async function handleInstancePages(
     if (!isValidSlug(slug)) {
       return Response.json({ error: NAME_RULE }, { status: 400 })
     }
-    const bundle = (await readBundleFile(app, "bundle.json")) as Bundle
+    const bundle = isUninstall ? null : ((await readBundleFile(app, "bundle.json")) as Bundle)
     const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
 
     const { readable, writable } = new TransformStream()
@@ -139,14 +147,21 @@ export async function handleInstancePages(
     const encoder = new TextEncoder()
     const send = (event: object) =>
       writer.write(encoder.encode(`${JSON.stringify(event)}\n`))
+    const onStep = (step: object) => send({ type: "step", ...step })
     void (async () => {
+      if (!bundle) {
+        const isDone = await uninstall({ app, token: session.token, accountId, slug, onStep })
+        await send({ type: "done", isDone })
+        await writer.close()
+        return
+      }
       const installUrl = await provision({
         app,
         token: session.token,
         accountId,
         slug,
         bundle,
-        onStep: (step) => send({ type: "step", ...step }),
+        onStep,
       })
       const label = `Open ${app.noun.singular}`
       await send({
@@ -228,7 +243,7 @@ function landingPage(shownApps: App[]) {
     `<section class="hero">
       <span class="eyebrow">Free, open source and set up in a minute</span>
       <h1 class="display">Your team's apps, <span class="gradient-text">on your own Cloudflare account.</span></h1>
-      <p class="lead">Pick an app, sign in with Cloudflare and it's ready. Your data stays with you, and only your team can sign in.</p>
+      <p class="lead">Pick an app, sign in with Cloudflare and it's ready. Your data stays with you, and only the people you add can sign in.</p>
     </section>
     <section id="apps" class="showcase">${cards}</section>
     <section class="teaser">
@@ -246,7 +261,7 @@ function landingPage(shownApps: App[]) {
         [
           ["Pick an app", "See what it does and which Cloudflare services it uses."],
           ["Sign in with Cloudflare", "Or create a free account. Luvaflare sets up what the app needs on your account for you."],
-          ["All done!", "Start using it right away. Everyone in your Cloudflare account can sign in."],
+          ["All done!", "Start using it right away, and add your team by email."],
         ],
         true,
       )}</div>
@@ -257,7 +272,7 @@ function landingPage(shownApps: App[]) {
       <div class="grid-4">${tiles([
         ["Free to use", "Luvaflare and the apps cost nothing. You only pay Cloudflare for what your apps use."],
         ["Your data stays yours", "Messages, repos and files live in your Cloudflare account. Luvaflare stores nothing."],
-        ["Only your team gets in", "Cloudflare Access lets people in your account sign in, and nobody else."],
+        ["Only your team gets in", "Cloudflare Access lets the people you add sign in with their email, and nobody else."],
         ["Open source", "Every app's code is on GitHub. Fork it, change whatever you like and deploy your own version."],
       ])}</div>
     </section>
@@ -311,7 +326,7 @@ function appPage(app: App) {
         <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
         <p class="app-name">${escape(app.name)}</p>
         <h1 class="display">${escape(app.tagline)}</h1>
-        <p class="lead">${escape(app.description)} Free and open source, and only people in your Cloudflare account can sign in.</p>
+        <p class="lead">${escape(app.description)} Free and open source, and only the people you add can sign in.</p>
         <div class="buttons">
           <a class="btn btn-primary btn-lg" href="/install/${app.id}">Install ${escape(app.name)}</a>
           <a class="btn btn-lg" href="${escape(app.sourceUrl)}">${GITHUB_ICON}Source on GitHub</a>
@@ -382,7 +397,7 @@ function installPage(app: App) {
         .join("")}</ul>
       <div class="buttons"><a class="btn btn-primary btn-lg" href="/connect?app=${app.id}">Continue with Cloudflare</a></div>
       <p class="hint">Cloudflare asks you to approve this. Free: you only pay Cloudflare for what ${escape(app.name)} uses. Already installed? <a href="/my-apps">Open My apps</a>.</p>
-      <p class="hint">No Cloudflare account? <a href="https://dash.cloudflare.com/sign-up">Create one for free</a>, then come back here. New accounts are asked for a payment method to turn on ${app.resources.some((resource) => resource.type === "r2") ? "R2 and Zero Trust" : "Zero Trust"}, even though their free tiers cost nothing.</p>
+      <p class="hint">No Cloudflare account? <a href="https://dash.cloudflare.com/sign-up">Create one for free</a>, then come back here. New accounts are asked for a payment method to turn on ${app.resources.some((resource) => resource.type === "r2" && !resource.optional) ? "R2 and Zero Trust" : "Zero Trust"}, even though their free tiers cost nothing.</p>
     </section>`,
     {
       wide: true,
@@ -400,8 +415,13 @@ function getServices(app: App) {
   return [
     ["Workers", `Runs ${app.name}'s server and web app.`],
     ...(app.durableObjectsPurpose ? [["Durable Objects", app.durableObjectsPurpose]] : []),
-    ...app.resources.map((resource) => [names[resource.type], resource.purpose]),
-    ["Access", `Only people in your Cloudflare account can sign in to ${app.name}.`],
+    ...app.resources.map((resource) => [
+      names[resource.type],
+      resource.optional
+        ? `${resource.purpose} Optional: without it, ${resource.optional.feature} are off.`
+        : resource.purpose,
+    ]),
+    ["Access", `Only the people you add can sign in to ${app.name}, with a code sent to their email.`],
   ]
 }
 
@@ -434,13 +454,25 @@ function myAppsPage(shownApps: App[], signedIn: SignedIn, nativeApp: App | undef
       <ul class="card list">${appRows}</ul>
     </div>
     ${PROGRESS}
+    <dialog id="uninstall" class="card" aria-labelledby="uninstall-title">
+      <form method="dialog">
+        <h2 id="uninstall-title">Uninstall <span data-name></span>?</h2>
+        <p class="hint">It's deleted from your Cloudflare account with all its data. This can't be undone. Members and your other apps stay.</p>
+        <label for="uninstall-name">Type <strong data-name></strong> to confirm</label>
+        <input id="uninstall-name" autocomplete="off" autocapitalize="none" spellcheck="false">
+        <div class="buttons">
+          <button type="submit" value="cancel" class="btn">Cancel</button>
+          <button type="submit" value="ok" class="btn btn-danger" disabled>Uninstall</button>
+        </div>
+      </form>
+    </dialog>
     <script>${installScript(signedIn.session.scopes)}</script>`,
-    { nav: `<a href="/">All apps</a>` },
+    { nav: `<a href="/">All apps</a><a href="/members">Members</a>` },
   )
 }
 
 // The form to create an install of the app. Without the app's permissions,
-// creating signs in for them first and comes back with the name typed.
+// creating signs in for them first, then comes back and starts.
 function createPage(app: App, session: Session, accounts: Account[], name: string) {
   const { noun } = app
   const accountField =
@@ -477,7 +509,8 @@ function createPage(app: App, session: Session, accounts: Account[], name: strin
   )
 }
 
-// When the sign-in doesn't cover the app, Update signs in for it first
+// When the sign-in doesn't cover the app, Update signs in for it first and
+// then starts (see installScript)
 function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undefined) {
   const { app, slug } = install
   const latestVersion = signedIn.latestVersions[app.id]
@@ -493,16 +526,21 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
   ]
     .filter(Boolean)
     .join(" · ")
+  // Updating also tries to create the missing resources again
+  const setUpLabel = install.missingFeatures.length
+    ? `Set up ${install.missingFeatures.join(" and ")}`
+    : null
+  const fields = `<input type="hidden" name="appId" value="${app.id}">
+    <input type="hidden" name="accountId" value="${install.accountId}">
+    <input type="hidden" name="name" value="${escape(slug)}">`
   let update = ""
-  if (hasUpdate) {
-    update = canUpdate
-      ? `<form data-install data-title="Updating ${escape(slug)}">
-          <input type="hidden" name="appId" value="${app.id}">
-          <input type="hidden" name="accountId" value="${install.accountId}">
-          <input type="hidden" name="name" value="${escape(slug)}">
-          <button type="submit" class="btn btn-sm btn-ghost">Update</button>
-        </form>`
-      : `<a class="btn btn-sm btn-ghost" href="/connect?app=${app.id}&next=/my-apps" title="Cloudflare asks you to approve ${escape(app.name)}'s permissions first">Allow update</a>`
+  if (hasUpdate || setUpLabel) {
+    update = `<form data-install data-title="Updating ${escape(slug)}">
+        ${fields}
+        <button type="submit" class="btn btn-sm btn-ghost"${
+          canUpdate ? "" : ` title="Cloudflare asks you to approve ${escape(app.name)}'s permissions first"`
+        }>${hasUpdate ? "Update" : escape(setUpLabel!)}</button>
+      </form>`
   }
   return `<li>
     <img class="app-icon" src="/${app.id}${app.favicon.path}" alt="">
@@ -511,7 +549,12 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
         hasUpdate
           ? ` <span class="badge" title="${escape(`${formatVersion(install.version ?? "unknown")} → ${formatVersion(latestVersion)}`)}">Update available</span>`
           : ""
-      }
+      }${install.missingFeatures
+        .map(
+          (feature) =>
+            ` <span class="badge">${escape(capitalize(feature))} off</span>`,
+        )
+        .join("")}
       <small>${details}</small>
     </div>
     <div class="actions">
@@ -521,12 +564,27 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
           ? `<a class="btn btn-sm" href="${escape(openHref(install.url, nativeRedirect))}">${nativeRedirect ? "Open in the app" : "Open"}</a>`
           : ""
       }
+      <details class="menu">
+        <summary class="btn btn-sm btn-ghost" aria-label="More for ${escape(slug)}" title="More">⋯</summary>
+        <div class="menu-items card">
+          <form data-install data-title="Checking ${escape(slug)}">
+            ${fields}
+            <button type="submit" class="btn btn-sm btn-ghost" title="Runs every install step again, which checks each one and fixes what's missing">Check and repair</button>
+          </form>
+          <form data-uninstall data-title="Uninstalling ${escape(slug)}">
+            ${fields}
+            <button type="submit" class="btn btn-sm btn-ghost danger">Uninstall</button>
+          </form>
+        </div>
+      </details>
     </div>
   </li>`
 }
 
-// The apps' workers in an account: named <id>-* and carrying the app's
-// <ID>_VERSION marker the installer sets
+// The apps' workers in an account, from the directory's installs/ keys (see
+// README.md). Workers without one, installed before the directory, are
+// recognized by their <ID>_VERSION marker instead. Keys of deleted workers
+// are skipped since only existing workers are listed.
 async function listInstalls(
   shownApps: App[],
   token: string,
@@ -534,11 +592,12 @@ async function listInstalls(
 ): Promise<Install[]> {
   const api = createApi(token)
   const base = `/accounts/${account.id}/workers`
-  const [scripts, subdomain] = await Promise.all([
+  const [scripts, subdomain, entries] = await Promise.all([
     api<{ id: string }[]>("GET", `${base}/scripts`).catch(() => []),
     api<{ subdomain: string }>("GET", `${base}/subdomain`)
       .then((result) => result.subdomain)
       .catch(() => null),
+    listInstallEntries(api, account.id).catch(() => new Map<string, InstallEntry>()),
   ])
 
   const installs = await Promise.all(
@@ -547,13 +606,8 @@ async function listInstalls(
       if (!app) {
         return null
       }
-      const settings = await api<{
-        bindings: { name: string; text?: string }[]
-      }>("GET", `${base}/scripts/${script.id}/settings`).catch(() => null)
-      const marker = settings?.bindings.find(
-        (binding) => binding.name === getVersionBinding(app),
-      )
-      if (!marker) {
+      const entry = entries.get(script.id) ?? (await getEntryFromBindings(api, base, app, script.id))
+      if (!entry) {
         return null
       }
       return {
@@ -562,11 +616,48 @@ async function listInstalls(
         accountName: account.name,
         slug: script.id.slice(app.id.length + 1),
         url: subdomain ? `https://${script.id}.${subdomain}.workers.dev` : null,
-        version: marker.text ?? null,
+        version: entry.version,
+        missingFeatures: entry.missingFeatures,
       }
     }),
   )
   return installs.filter((install) => install !== null)
+}
+
+// For workers without a directory entry: an install has the <ID>_VERSION
+// marker, and an optional resource is missing when its binding is
+async function getEntryFromBindings(api: Api, base: string, app: App, scriptName: string) {
+  const settings = await api<{ bindings: { name: string; text?: string }[] }>(
+    "GET",
+    `${base}/scripts/${scriptName}/settings`,
+  ).catch(() => null)
+  const marker = settings?.bindings.find((binding) => binding.name === getVersionBinding(app))
+  if (!settings || !marker) {
+    return null
+  }
+  const names = settings.bindings.map((binding) => binding.name)
+  return {
+    version: marker.text ?? null,
+    missingFeatures: getMissingFeatures(
+      app,
+      app.resources.filter((resource) => names.includes(resource.binding)),
+    ),
+  }
+}
+
+// By worker name
+async function listInstallEntries(api: Api, accountId: string) {
+  const directoryId = await findDirectory(api, accountId)
+  if (!directoryId) {
+    return new Map<string, InstallEntry>()
+  }
+  const keys = await api<{ name: string; metadata?: InstallEntry }[]>(
+    "GET",
+    `/accounts/${accountId}/storage/kv/namespaces/${directoryId}/keys?prefix=installs/`,
+  )
+  return new Map(
+    keys.flatMap((key) => (key.metadata ? [[key.name.slice("installs/".length), key.metadata]] : [])),
+  )
 }
 
 // Versions are the git commit of the bundle, with "-dirty.<content hash>"
@@ -593,6 +684,7 @@ function installScript(scopes: string[]) {
       app.id,
       {
         steps: getProvisionSteps(app),
+        uninstallSteps: getUninstallSteps(app),
         ready: `${capitalize(app.noun.singular)} ready`,
         // Whether the sign-in has the app's permissions
         isCovered: getMissingScopes(app, scopes).length === 0,
@@ -610,12 +702,16 @@ let isRunning = false
 window.addEventListener("beforeunload", (event) => {
   if (isRunning) event.preventDefault()
 })
-// Signs in for the app and comes back, keeping the name typed so far
+// Signs in for the app and comes back to start the install or update
 function connect(form, data) {
   const next = form.dataset.create !== undefined
-    ? "/install/" + data.appId + "?name=" + encodeURIComponent(data.name)
-    : "/my-apps"
+    ? "/install/" + data.appId + "?" + new URLSearchParams({ name: data.name, accountId: data.accountId, start: "1" })
+    : "/my-apps?update=" + encodeURIComponent(updateKey(data))
   location.href = "/connect?app=" + data.appId + "&next=" + encodeURIComponent(next)
+}
+
+function updateKey(data) {
+  return data.accountId + "/" + data.appId + "-" + data.name
 }
 
 for (const form of document.querySelectorAll("form[data-install]")) {
@@ -625,10 +721,63 @@ for (const form of document.querySelectorAll("form[data-install]")) {
   })
 }
 
+// Menus close when choosing an item, clicking elsewhere or pressing Escape
+document.addEventListener("click", (event) => {
+  for (const menu of document.querySelectorAll("details.menu[open]")) {
+    if (!menu.contains(event.target) || event.target.closest("button")) menu.open = false
+  }
+})
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return
+  for (const menu of document.querySelectorAll("details.menu[open]")) {
+    menu.open = false
+    menu.querySelector("summary").focus()
+  }
+})
+
+// Uninstalling asks to type the name first
+const dialog = document.getElementById("uninstall")
+for (const form of document.querySelectorAll("form[data-uninstall]")) {
+  form.addEventListener("submit", (event) => {
+    event.preventDefault()
+    const name = form.elements.name.value
+    for (const element of dialog.querySelectorAll("[data-name]")) element.textContent = name
+    const input = dialog.querySelector("input")
+    const confirm = dialog.querySelector("[value=ok]")
+    input.value = ""
+    confirm.disabled = true
+    input.oninput = () => { confirm.disabled = input.value.trim() !== name }
+    dialog.returnValue = ""
+    dialog.onclose = () => { if (dialog.returnValue === "ok") install(form) }
+    dialog.showModal()
+  })
+}
+
+// Back from signing in for an update. Only when the sign-in now covers the
+// app, so declining the permissions doesn't send the user back again.
+const pendingUpdate = new URLSearchParams(location.search).get("update")
+if (pendingUpdate) {
+  history.replaceState(null, "", location.pathname)
+  const form = [...document.querySelectorAll("form[data-install]:not([data-create])")].find(
+    (form) => updateKey(Object.fromEntries(new FormData(form))) === pendingUpdate,
+  )
+  if (form && APPS[form.elements.appId.value].isCovered) install(form)
+}
+
+// Back from signing in to create an install, with the name and account
+// filled in. Same check as for updates.
+const createForm = document.querySelector("form[data-create]")
+const params = new URLSearchParams(location.search)
+if (createForm && params.has("start")) {
+  history.replaceState(null, "", location.pathname + "?name=" + encodeURIComponent(params.get("name") ?? ""))
+  if (params.has("accountId")) createForm.elements.accountId.value = params.get("accountId")
+  if (APPS[createForm.elements.appId.value].isCovered && createForm.reportValidity()) install(createForm)
+}
+
 function setStep(item, status, detail, url) {
   item.className = status
   item.querySelector("span").textContent =
-    status === "done" ? "✓" : status === "failed" ? "✕" : ""
+    status === "done" ? "✓" : status === "failed" ? "✕" : status === "skipped" ? "!" : ""
   const small = item.querySelector("small")
   small.textContent = detail || ""
   if (url) {
@@ -651,7 +800,14 @@ function button(label, className, onClick) {
 async function install(form) {
   const data = Object.fromEntries(new FormData(form))
   const app = APPS[data.appId]
-  if (!app.isCovered) return connect(form, data)
+  const isUninstall = form.dataset.uninstall !== undefined
+  const steps = isUninstall ? app.uninstallSteps : app.steps
+  // Signing in again for an uninstall comes back without starting it, so it's
+  // confirmed again
+  const signIn = () => isUninstall
+    ? location.href = "/connect?app=" + data.appId + "&next=/my-apps"
+    : connect(form, data)
+  if (!app.isCovered) return signIn()
   main.hidden = true
   progress.hidden = false
   result.hidden = true
@@ -659,7 +815,7 @@ async function install(form) {
   progress.querySelector("h2").textContent =
     form.dataset.title.replace("{name}", data.name.trim().toLowerCase()) + "…"
   list.replaceChildren(
-    ...app.steps.map((label) => {
+    ...steps.map((label) => {
       const item = document.createElement("li")
       item.innerHTML = "<span></span><div><div></div><small></small></div>"
       item.querySelector("div div").textContent = label
@@ -674,12 +830,12 @@ async function install(form) {
     const response = await fetch("/api/installs", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(data),
+      body: JSON.stringify({ ...data, isUninstall }),
     })
     // The sign-in expired
     if (response.status === 401 || response.status === 403) {
       isRunning = false
-      return connect(form, data)
+      return signIn()
     }
     if (!response.ok) throw new Error(String(response.status))
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -693,7 +849,7 @@ async function install(form) {
       for (const line of lines.filter(Boolean)) {
         const event = JSON.parse(line)
         if (event.type === "step") {
-          setStep(list.children[app.steps.indexOf(event.label)], event.status, event.detail, event.url)
+          setStep(list.children[steps.indexOf(event.label)], event.status, event.detail, event.url)
         } else {
           done = event
         }
@@ -708,17 +864,25 @@ async function install(form) {
   for (const item of list.querySelectorAll(".running")) {
     setStep(item, "failed", "Something went wrong. Try again, every step can be rerun.")
   }
-  const isReady = Boolean(done && done.url)
-  progress.querySelector("h2").textContent = isReady ? app.ready : "Something went wrong"
-  result.querySelector(".hint").textContent = isReady
-    ? "Members of your Cloudflare account sign in with Cloudflare."
-    : "Fix the failed step if it says how, then try again. Every step can be rerun."
-  const back = button("Back to My apps", "btn")
+  const isReady = Boolean(done && (isUninstall ? done.isDone : done.url))
+  progress.querySelector("h2").textContent = !isReady
+    ? "Something went wrong"
+    : isUninstall ? data.name + " uninstalled" : app.ready
+  result.querySelector(".hint").textContent = !isReady
+    ? "Fix the failed step if it says how, then try again. Every step can be rerun."
+    : isUninstall
+      ? "It's deleted with all its data. Members and your other apps stay."
+      : "Add your team on the Members page. They sign in with a code sent to their email."
+  const back = button("Back to My apps", isReady && isUninstall ? "btn btn-primary" : "btn")
   back.href = "/my-apps"
-  if (isReady) {
+  if (isReady && isUninstall) {
+    result.querySelector(".buttons").replaceChildren(back)
+  } else if (isReady) {
     const open = button(done.label, "btn btn-primary")
     open.href = done.url
-    result.querySelector(".buttons").replaceChildren(open, back)
+    const members = button("Add members", "btn")
+    members.href = "/members?account=" + encodeURIComponent(data.accountId)
+    result.querySelector(".buttons").replaceChildren(open, members, back)
   } else {
     result
       .querySelector(".buttons")

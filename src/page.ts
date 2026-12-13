@@ -109,6 +109,18 @@ export function page(
       .btn-primary:hover { background: hsl(var(--primary) / 0.88); }
       .btn-ghost { background: transparent; border-color: transparent; box-shadow: none; }
       .btn-ghost:hover { background: hsl(var(--accent)); }
+      .btn-danger { background: hsl(var(--destructive)); color: #fff; border-color: transparent; }
+      .btn-danger:hover { background: hsl(var(--destructive) / 0.88); }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      /* A "⋯" menu of row actions */
+      details.menu { position: relative; }
+      details.menu summary { list-style: none; font-size: 18px; }
+      details.menu summary::-webkit-details-marker { display: none; }
+      .menu-items { position: absolute; right: 0; top: calc(100% + 4px); z-index: 10; display: flex; flex-direction: column; min-width: 180px; padding: 4px; }
+      .menu-items .btn { width: 100%; justify-content: flex-start; }
+      .menu-items .danger { color: hsl(var(--destructive)); }
+      dialog.card { width: calc(100% - 32px); max-width: 440px; color: inherit; }
+      dialog::backdrop { background: #0008; }
       @media (pointer: coarse) { .btn, .btn-sm { min-height: 44px; } }
       .card .btn-primary { margin-top: 24px; }
       .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
@@ -151,6 +163,7 @@ export function page(
       .steps .running > span { border-top-color: hsl(var(--foreground)); animation: spin 0.8s linear infinite; }
       .steps .done > span { border-color: transparent; background: hsl(var(--ok)); color: hsl(var(--background)); }
       .steps .failed > span { border-color: transparent; background: hsl(var(--destructive)); color: #fff; }
+      .steps .skipped > span { border-color: transparent; background: hsl(38 92% 50%); color: #fff; }
       .perms-title { margin: 24px 0 0; font-weight: 500; }
       .perms { margin-top: 4px; }
       .perms li > span { border-color: transparent; background: hsl(var(--glow-a) / 0.15); color: hsl(var(--glow-a)); }
