@@ -1,6 +1,6 @@
 import { findApp } from "./apps"
 import { type Env, getOAuthClient, type OAuthClient } from "./env"
-import { escape, page } from "./page"
+import { page } from "./page"
 import { getScopes } from "./permissions"
 
 // Sign in with Cloudflare OAuth. /connect?app=<id> asks for what that app
@@ -70,7 +70,7 @@ export async function handleOAuthCallback(request: Request, env: Env) {
   }
   const url = new URL(request.url)
   if (url.searchParams.get("error")) {
-    return page("Sign-in failed", `<pre>${escape(url.search)}</pre>`)
+    return signInFailedPage(Object.fromEntries(url.searchParams))
   }
 
   const [state, verifier, flow] = (getCookie(request, FLOW_COOKIE) ?? "").split(".")
@@ -92,7 +92,7 @@ export async function handleOAuthCallback(request: Request, env: Env) {
   })
   const token = (await tokenResponse.json()) as Record<string, unknown>
   if (!tokenResponse.ok) {
-    return page("Token exchange failed", `<pre>${escape(JSON.stringify(token, null, 2))}</pre>`)
+    return signInFailedPage(token)
   }
 
   const { scope, next } = JSON.parse(new TextDecoder().decode(fromBase64Url(flow))) as {
@@ -142,6 +142,18 @@ export function getCookie(request: Request, name: string) {
     ?.split(/;\s*/)
     .find((cookie) => cookie.startsWith(`${name}=`))
     ?.slice(name.length + 1)
+}
+
+// The details go to the worker and browser consoles, since they're only
+// useful for debugging (e.g. a scope the OAuth client doesn't allow)
+function signInFailedPage(details: Record<string, unknown>) {
+  console.error("Sign-in failed", details)
+  return page(
+    "Sign-in failed",
+    `<p class="hint">Something went wrong signing in with Cloudflare. Try again, or come back in a while.</p>
+    <div class="buttons"><a class="btn btn-primary" href="/my-apps">Try again</a></div>
+    <script>console.error("Sign-in failed", ${JSON.stringify(details).replace(/</g, "\\u003c")})</script>`,
+  )
 }
 
 function notConfiguredPage() {

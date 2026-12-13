@@ -13,6 +13,7 @@ export function page(
     colors?: [string, string]
     // The app's icon on its pages, e.g. { path: "/luvachat/favicon.png", type: "image/png" }
     favicon?: { path: string; type: string }
+    status?: number
   } = {},
 ) {
   const [glowA, glowB] = options.colors ?? ["262 83% 58%", "217 91% 60%"]
@@ -281,7 +282,7 @@ export function page(
       <main class="container${options.wide ? "" : " narrow"}">${options.wide ? "" : `<h1>${escape(title)}</h1>`}${body}</main>
       <footer><div class="container"><p>Free to use. Made by <a href="https://x.com/luvasimon">Simon Bengtsson</a>. Not affiliated with Cloudflare.</p></div></footer>
     </body></html>`,
-    { headers: { "content-type": "text/html; charset=utf-8" } },
+    { status: options.status, headers: { "content-type": "text/html; charset=utf-8" } },
   )
 }
 

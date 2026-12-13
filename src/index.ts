@@ -3,6 +3,7 @@ import type { Env } from "./env"
 import { handleInstancePages } from "./instancePages"
 import { handleMembers } from "./members"
 import { handleOAuthCallback, startOAuth } from "./oauth"
+import { page } from "./page"
 import { handlePush } from "./push"
 
 // Luvaflare: the hub for the Luva apps that run on people's own Cloudflare
@@ -17,23 +18,40 @@ import { handlePush } from "./push"
 // Nothing is stored: the Cloudflare token lives in an encrypted cookie.
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url)
-    const [, appId, ...rest] = url.pathname.split("/")
-    if (rest.join("/") === "push/apns" && request.method === "POST") {
-      const app = findApp(appId)
-      if (app) {
-        return handlePush(request, env, app)
+    // Instead of Cloudflare's error page. The error is in the worker logs.
+    return handle(request, env).catch((error) => {
+      console.error("Request failed", request.method, new URL(request.url).pathname, error)
+      // Pages and form posts get a page, the hub's own fetches JSON
+      if (!request.headers.get("accept")?.includes("text/html")) {
+        return Response.json({ error: "Something went wrong" }, { status: 500 })
       }
-    }
-    if (url.pathname === "/connect") {
-      return startOAuth(request, env)
-    }
-    if (url.pathname === "/members") {
-      return handleMembers(request, env)
-    }
-    if (url.pathname === "/oauth/callback") {
-      return handleOAuthCallback(request, env)
-    }
-    return (await handleInstancePages(request, env)) ?? env.ASSETS.fetch(request)
+      return page(
+        "Something went wrong",
+        `<p class="hint">Try again, or come back in a while.</p>
+        <div class="buttons"><a class="btn btn-primary" href="/my-apps">Back to My apps</a></div>`,
+        { status: 500 },
+      )
+    })
   },
+}
+
+async function handle(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url)
+  const [, appId, ...rest] = url.pathname.split("/")
+  if (rest.join("/") === "push/apns" && request.method === "POST") {
+    const app = findApp(appId)
+    if (app) {
+      return handlePush(request, env, app)
+    }
+  }
+  if (url.pathname === "/connect") {
+    return startOAuth(request, env)
+  }
+  if (url.pathname === "/members") {
+    return handleMembers(request, env)
+  }
+  if (url.pathname === "/oauth/callback") {
+    return handleOAuthCallback(request, env)
+  }
+  return (await handleInstancePages(request, env)) ?? env.ASSETS.fetch(request)
 }
