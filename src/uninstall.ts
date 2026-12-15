@@ -1,11 +1,11 @@
 import type { App, Resource } from "./apps"
 import { createApi } from "./cloudflareApi"
-import { findDirectory, getVersionBinding, ProvisionError, type ProvisionStep } from "./provision"
+import { findKv, getVersionBinding, ProvisionError, type ProvisionStep } from "./provision"
 
 // Deletes an install: its worker (with its Durable Objects' data), Access app,
-// resources and directory keys. Like provisioning, every step can be rerun,
+// resources and keys in the shared KV. Like provisioning, every step can be rerun,
 // and what's already gone counts as done. The account's members policy and
-// directory stay, since the other installs use them.
+// shared KV stay, since the other installs use them.
 
 const RESOURCE_STEPS: Record<Resource["type"], string> = {
   r2: "Delete R2 bucket",
@@ -19,7 +19,7 @@ export function getUninstallSteps(app: App) {
     "Delete worker",
     "Delete Cloudflare Access app",
     ...app.resources.map((resource) => RESOURCE_STEPS[resource.type]),
-    "Remove from member directory",
+    "Remove shared app data",
   ]
 }
 
@@ -53,14 +53,14 @@ export async function uninstall(options: {
     }
   }
 
-  let directoryId: string | null = null
+  let kvId: string | null = null
   let workerExists = false
   // Resources are found by name, so only go on when the worker carries the
-  // marker or, after a run that already deleted it, the directory lists it
+  // marker or, after a run that already deleted it, the shared KV lists it
   const isInstall = await step("Check install", async () => {
     const scripts = await api<{ id: string }[]>("GET", `${account}/workers/scripts`)
     workerExists = scripts.some((script) => script.id === name)
-    directoryId = await findDirectory(api, accountId)
+    kvId = await findKv(api, accountId)
     if (workerExists) {
       const settings = await api<{ bindings: { name: string }[] }>(
         "GET",
@@ -72,8 +72,8 @@ export async function uninstall(options: {
       return `Uninstalling ${name}`
     }
     const isListed =
-      directoryId &&
-      (await api("GET", `${account}/storage/kv/namespaces/${directoryId}/metadata/installs%2F${name}`).then(
+      kvId &&
+      (await api("GET", `${account}/storage/kv/namespaces/${kvId}/metadata/installs%2F${name}`).then(
         () => true,
         () => false,
       ))
@@ -117,12 +117,12 @@ export async function uninstall(options: {
       () => deleteResource(api, accountId, name, resource),
     ]),
     [
-      "Remove from member directory",
+      "Remove shared app data",
       async () => {
-        if (!directoryId) {
-          return "No directory"
+        if (!kvId) {
+          return "No shared app data"
         }
-        const base = `${account}/storage/kv/namespaces/${directoryId}`
+        const base = `${account}/storage/kv/namespaces/${kvId}`
         const seenKeys = await api<{ name: string }[]>("GET", `${base}/keys?prefix=seen/`)
         const keys = [
           `installs/${name}`,

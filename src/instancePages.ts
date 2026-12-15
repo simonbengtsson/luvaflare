@@ -1,12 +1,19 @@
 import { type App, apps, capitalize, findApp } from "./apps"
 import { type Api, createApi } from "./cloudflareApi"
+import {
+  checkCustomBuild,
+  getCustomPrefix,
+  handleBuildUpload,
+  isValidVersion,
+} from "./customBuilds"
 import type { Env } from "./env"
 import { getCookie, getSession, type Session } from "./oauth"
 import { escape, page } from "./page"
 import { getMissingScopes } from "./permissions"
 import {
+  BUNDLE_FORMAT_VERSION,
   type Bundle,
-  findDirectory,
+  findKv,
   getMissingFeatures,
   getProvisionSteps,
   type InstallEntry,
@@ -29,7 +36,8 @@ import { getUninstallSteps, uninstall } from "./uninstall"
 //   install) and Uninstall, and the apps to install. It signs in first, only
 //   to list installs.
 // Creating, updating and uninstalling go through POST /api/installs, which
-// streams each step as a line of JSON so the page can show progress. A native app opens
+// streams each step as a line of JSON so the page can show progress. Custom
+// builds are uploaded first through /api/builds (see customBuilds.ts). A native app opens
 // /?native=<id>, which shows only that app and makes Open sign in to the app
 // instead.
 
@@ -62,6 +70,7 @@ type Install = {
   version: string | null
   // Features of optional resources the install doesn't have yet
   missingFeatures: string[]
+  isCustom: boolean
 }
 
 type Account = { id: string; name: string }
@@ -82,7 +91,9 @@ export async function handleInstancePages(
   const pageApp = second === undefined ? findApp(first) : undefined
   const installApp = first === "install" && !rest.length ? findApp(second) : undefined
   if (
-    !["/", "/my-apps", "/dashboard", "/api/installs"].includes(url.pathname) &&
+    !["/", "/my-apps", "/dashboard", "/api/installs", "/api/builds/missing", "/api/builds/file"].includes(
+      url.pathname,
+    ) &&
     !pageApp &&
     !installApp
   ) {
@@ -110,25 +121,36 @@ export async function handleInstancePages(
   const shownApps = nativeApp?.nativeRedirect ? [nativeApp] : apps
 
   const session = await getSession(request, env)
-  const readBundleFile = (app: App, name: string) =>
-    env.ASSETS.fetch(new Request(new URL(`/${app.id}/bundle/${name}`, request.url))).then(
-      (response) => {
-        if (!response.ok) {
-          throw new Error(`No ${app.id} bundle. Run scripts/bundle.ts before deploying.`)
-        }
-        return response.json()
-      },
-    )
+  // From the BUNDLES bucket (see README.md)
+  const readBundleFile = async (key: string) => {
+    const object = await env.BUNDLES.get(key)
+    if (!object) {
+      throw new Error(`No ${key} in the bundles bucket. Publish it with scripts/bundle.ts.`)
+    }
+    return object
+  }
+  const getLatestVersion = async (app: App) =>
+    ((await (await readBundleFile(`${app.id}/latest.json`)).json()) as { version: string }).version
+
+  if (url.pathname.startsWith("/api/builds/")) {
+    if (!session) {
+      return Response.json({ error: "Signed out" }, { status: 401 })
+    }
+    const app = findApp(url.searchParams.get("appId") ?? "")!
+    return handleBuildUpload(request, env, session, app, url.searchParams.get("accountId") ?? "")
+  }
 
   if (url.pathname === "/api/installs") {
     if (!session) {
       return Response.json({ error: "Signed out" }, { status: 401 })
     }
-    const { appId, accountId, name, isUninstall } = (await request.json()) as {
+    const { appId, accountId, name, isUninstall, customVersion } = (await request.json()) as {
       appId: string
       accountId: string
       name: string
       isUninstall?: boolean
+      // A custom build uploaded through /api/builds
+      customVersion?: string
     }
     const app = findApp(appId)!
     // The page signs in again for the app's scopes
@@ -139,7 +161,25 @@ export async function handleInstancePages(
     if (!isValidSlug(slug)) {
       return Response.json({ error: NAME_RULE }, { status: 400 })
     }
-    const bundle = isUninstall ? null : ((await readBundleFile(app, "bundle.json")) as Bundle)
+    if (customVersion !== undefined && !isValidVersion(customVersion)) {
+      return Response.json({ error: "Unexpected build version" }, { status: 400 })
+    }
+    // Custom builds live in the account's own folder, in the same layout
+    const prefix = customVersion ? getCustomPrefix(accountId, app) : app.id
+    let bundle: Bundle | null = null
+    if (!isUninstall) {
+      const version = customVersion ?? (await getLatestVersion(app))
+      const manifest = await env.BUNDLES.get(`${prefix}/${version}/manifest.json`)
+      if (!manifest && customVersion) {
+        return Response.json(
+          { error: "This build is no longer on Luvaflare. Upload it again." },
+          { status: 400 },
+        )
+      }
+      bundle = (await (manifest ?? (await readBundleFile(`${prefix}/${version}/manifest.json`))).json()) as Bundle
+    }
+    const custom =
+      bundle && customVersion ? { problem: await checkCustomBuild(env, app, accountId, bundle) } : undefined
     const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
 
     const { readable, writable } = new TransformStream()
@@ -161,6 +201,12 @@ export async function handleInstancePages(
         accountId,
         slug,
         bundle,
+        custom,
+        // Assets are shared across versions
+        readBundleFile: (path) =>
+          readBundleFile(
+            path.startsWith("assets/") ? `${prefix}/${path}` : `${prefix}/${bundle!.version}/${path}`,
+          ).then((object) => object.blob()),
         onStep,
       })
       const label = `Open ${app.noun.singular}`
@@ -199,7 +245,7 @@ export async function handleInstancePages(
     Promise.all(
       shownApps.map(async (app) => [
         app.id,
-        ((await readBundleFile(app, "version.json")) as { version: string }).version,
+        await getLatestVersion(app),
       ]),
     ),
   ])
@@ -495,6 +541,12 @@ function createPage(app: App, session: Session, accounts: Account[], name: strin
         <label for="name">Name</label>
         <input id="name" name="name" required autofocus placeholder="acme" maxlength="40" pattern="[a-z0-9]([a-z0-9\\-]*[a-z0-9])?" title="${NAME_RULE}" value="${escape(name)}" autocapitalize="none" autocomplete="off" spellcheck="false">
         <p class="hint">Lowercase letters, numbers and dashes. Used in the web address and in the resource names in Cloudflare.</p>
+        <details class="custom-build">
+          <summary>Install a custom build</summary>
+          <label for="build">Build file</label>
+          <input id="build" type="file" name="build" accept=".gz,.tgz,application/gzip">
+          <p class="hint">A fork of ${escape(app.name)}, built with <code>bun run bundle --out ${app.id}.tar.gz ${app.id}</code> in Luvaflare's repo. Leave it empty for the official ${escape(app.name)}.</p>
+        </details>
         <button type="submit" class="btn btn-primary">${isCovered ? `Create ${noun.singular}` : "Continue with Cloudflare"}</button>
       </form>
     </div>
@@ -514,7 +566,8 @@ function createPage(app: App, session: Session, accounts: Account[], name: strin
 function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undefined) {
   const { app, slug } = install
   const latestVersion = signedIn.latestVersions[app.id]
-  const hasUpdate = install.version !== latestVersion
+  // Custom builds only change when a new one is uploaded
+  const hasUpdate = !install.isCustom && install.version !== latestVersion
   const canUpdate = getMissingScopes(app, signedIn.session.scopes).length === 0
   const nativeRedirect = app === nativeApp ? app.nativeRedirect : undefined
   // The address opens the install, like Open
@@ -530,12 +583,23 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
   const setUpLabel = install.missingFeatures.length
     ? `Set up ${install.missingFeatures.join(" and ")}`
     : null
-  const fields = `<input type="hidden" name="appId" value="${app.id}">
+  const officialFields = `<input type="hidden" name="appId" value="${app.id}">
     <input type="hidden" name="accountId" value="${install.accountId}">
     <input type="hidden" name="name" value="${escape(slug)}">`
+  // Checking, repairing and setting up keep running the same custom build
+  const fields = install.isCustom
+    ? `${officialFields}<input type="hidden" name="customVersion" value="${escape(install.version ?? "")}">`
+    : officialFields
   let update = ""
-  if (hasUpdate || setUpLabel) {
+  if (install.isCustom) {
     update = `<form data-install data-title="Updating ${escape(slug)}">
+        ${officialFields}
+        <input type="file" name="build" accept=".gz,.tgz,application/gzip" hidden>
+        <button type="button" class="btn btn-sm btn-ghost" data-pick-build>Upload new build</button>
+      </form>`
+  }
+  if (hasUpdate || setUpLabel) {
+    update += `<form data-install data-title="Updating ${escape(slug)}">
         ${fields}
         <button type="submit" class="btn btn-sm btn-ghost"${
           canUpdate ? "" : ` title="Cloudflare asks you to approve ${escape(app.name)}'s permissions first"`
@@ -548,6 +612,10 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
       <strong>${escape(slug)}</strong>${
         hasUpdate
           ? ` <span class="badge" title="${escape(`${formatVersion(install.version ?? "unknown")} → ${formatVersion(latestVersion)}`)}">Update available</span>`
+          : ""
+      }${
+        install.isCustom
+          ? ` <span class="badge" title="${escape(formatVersion(install.version ?? "unknown"))}">Custom build</span>`
           : ""
       }${install.missingFeatures
         .map(
@@ -570,7 +638,14 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
           <form data-install data-title="Checking ${escape(slug)}">
             ${fields}
             <button type="submit" class="btn btn-sm btn-ghost" title="Runs every install step again, which checks each one and fixes what's missing">Check and repair</button>
-          </form>
+          </form>${
+            install.isCustom
+              ? `<form data-install data-title="Switching ${escape(slug)} to the official build">
+                  ${officialFields}
+                  <button type="submit" class="btn btn-sm btn-ghost" title="Replaces the custom build with the latest official version">Switch to official build</button>
+                </form>`
+              : ""
+          }
           <form data-uninstall data-title="Uninstalling ${escape(slug)}">
             ${fields}
             <button type="submit" class="btn btn-sm btn-ghost danger">Uninstall</button>
@@ -581,8 +656,8 @@ function installRow(install: Install, signedIn: SignedIn, nativeApp: App | undef
   </li>`
 }
 
-// The apps' workers in an account, from the directory's installs/ keys (see
-// README.md). Workers without one, installed before the directory, are
+// The apps' workers in an account, from the shared KV's installs/ keys (see
+// README.md). Workers without one, installed before it existed, are
 // recognized by their <ID>_VERSION marker instead. Keys of deleted workers
 // are skipped since only existing workers are listed.
 async function listInstalls(
@@ -618,13 +693,14 @@ async function listInstalls(
         url: subdomain ? `https://${script.id}.${subdomain}.workers.dev` : null,
         version: entry.version,
         missingFeatures: entry.missingFeatures,
+        isCustom: "custom" in entry && entry.custom === true,
       }
     }),
   )
   return installs.filter((install) => install !== null)
 }
 
-// For workers without a directory entry: an install has the <ID>_VERSION
+// For workers without an installs/ key: an install has the <ID>_VERSION
 // marker, and an optional resource is missing when its binding is
 async function getEntryFromBindings(api: Api, base: string, app: App, scriptName: string) {
   const settings = await api<{ bindings: { name: string; text?: string }[] }>(
@@ -647,13 +723,13 @@ async function getEntryFromBindings(api: Api, base: string, app: App, scriptName
 
 // By worker name
 async function listInstallEntries(api: Api, accountId: string) {
-  const directoryId = await findDirectory(api, accountId)
-  if (!directoryId) {
+  const kvId = await findKv(api, accountId)
+  if (!kvId) {
     return new Map<string, InstallEntry>()
   }
   const keys = await api<{ name: string; metadata?: InstallEntry }[]>(
     "GET",
-    `/accounts/${accountId}/storage/kv/namespaces/${directoryId}/keys?prefix=installs/`,
+    `/accounts/${accountId}/storage/kv/namespaces/${kvId}/keys?prefix=installs/`,
   )
   return new Map(
     keys.flatMap((key) => (key.metadata ? [[key.name.slice("installs/".length), key.metadata]] : [])),
@@ -683,6 +759,7 @@ function installScript(scopes: string[]) {
     apps.map((app) => [
       app.id,
       {
+        name: app.name,
         steps: getProvisionSteps(app),
         uninstallSteps: getUninstallSteps(app),
         ready: `${capitalize(app.noun.singular)} ready`,
@@ -693,6 +770,7 @@ function installScript(scopes: string[]) {
   )
   return `
 const APPS = ${JSON.stringify(config).replace(/</g, "\\u003c")}
+const BUNDLE_FORMAT_VERSION = ${BUNDLE_FORMAT_VERSION}
 const main = document.getElementById("main")
 const progress = document.getElementById("progress")
 const list = progress.querySelector(".steps")
@@ -719,6 +797,14 @@ for (const form of document.querySelectorAll("form[data-install]")) {
     event.preventDefault()
     install(form)
   })
+}
+
+// Upload new build: picking the file starts the update
+for (const pick of document.querySelectorAll("[data-pick-build]")) {
+  const form = pick.closest("form")
+  const input = form.elements.build
+  pick.onclick = () => input.click()
+  input.onchange = () => { if (input.files.length) install(form) }
 }
 
 // Menus close when choosing an item, clicking elsewhere or pressing Escape
@@ -758,8 +844,10 @@ for (const form of document.querySelectorAll("form[data-uninstall]")) {
 const pendingUpdate = new URLSearchParams(location.search).get("update")
 if (pendingUpdate) {
   history.replaceState(null, "", location.pathname)
+  // Not an upload form, which would run without its file
   const form = [...document.querySelectorAll("form[data-install]:not([data-create])")].find(
-    (form) => updateKey(Object.fromEntries(new FormData(form))) === pendingUpdate,
+    (form) => !form.querySelector("[data-pick-build]") &&
+      updateKey(Object.fromEntries(new FormData(form))) === pendingUpdate,
   )
   if (form && APPS[form.elements.appId.value].isCovered) install(form)
 }
@@ -801,12 +889,21 @@ async function install(form) {
   const data = Object.fromEntries(new FormData(form))
   const app = APPS[data.appId]
   const isUninstall = form.dataset.uninstall !== undefined
-  const steps = isUninstall ? app.uninstallSteps : app.steps
+  const file = form.elements.build?.files[0]
+  delete data.build
+  if (form.elements.build) form.elements.build.value = ""
+  const steps = [...(file ? ["Upload build"] : []), ...(isUninstall ? app.uninstallSteps : app.steps)]
   // Signing in again for an uninstall comes back without starting it, so it's
   // confirmed again
-  const signIn = () => isUninstall
-    ? location.href = "/connect?app=" + data.appId + "&next=/my-apps"
-    : connect(form, data)
+  // A picked file doesn't survive signing in, so uploads come back without
+  // starting, to pick it again
+  const signIn = () => {
+    if (!isUninstall && !file) return connect(form, data)
+    const next = file && form.dataset.create !== undefined
+      ? "/install/" + data.appId + "?name=" + encodeURIComponent(data.name)
+      : "/my-apps"
+    location.href = "/connect?app=" + data.appId + "&next=" + encodeURIComponent(next)
+  }
   if (!app.isCovered) return signIn()
   main.hidden = true
   progress.hidden = false
@@ -826,7 +923,14 @@ async function install(form) {
 
   isRunning = true
   let done = null
+  let error = null
   try {
+    if (file) {
+      const item = list.children[0]
+      setStep(item, "running")
+      data.customVersion = await uploadBuild(file, data, (detail) => { item.querySelector("small").textContent = detail })
+      setStep(item, "done", "Custom build " + data.customVersion)
+    }
     const response = await fetch("/api/installs", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -837,7 +941,9 @@ async function install(form) {
       isRunning = false
       return signIn()
     }
-    if (!response.ok) throw new Error(String(response.status))
+    if (!response.ok) {
+      throw new BuildError((await response.json().catch(() => null))?.error ?? "Something went wrong.")
+    }
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
     let buffer = ""
     for (;;) {
@@ -855,8 +961,12 @@ async function install(form) {
         }
       }
     }
-  } catch (error) {
-    console.error(error)
+  } catch (caught) {
+    console.error(caught)
+    error = caught instanceof BuildError ? caught.message : null
+    if (file && list.children[0].className === "running") {
+      setStep(list.children[0], "failed", error ?? "Something went wrong. Try again.")
+    }
   }
   isRunning = false
 
@@ -869,7 +979,7 @@ async function install(form) {
     ? "Something went wrong"
     : isUninstall ? data.name + " uninstalled" : app.ready
   result.querySelector(".hint").textContent = !isReady
-    ? "Fix the failed step if it says how, then try again. Every step can be rerun."
+    ? error ?? "Fix the failed step if it says how, then try again. Every step can be rerun."
     : isUninstall
       ? "It's deleted with all its data. Members and your other apps stay."
       : "Add your team on the Members page. They sign in with a code sent to their email."
@@ -886,9 +996,109 @@ async function install(form) {
   } else {
     result
       .querySelector(".buttons")
-      .replaceChildren(button("Try again", "btn btn-primary", () => install(form)), back)
+      .replaceChildren(
+        // A custom build needs its file again
+        ...(file ? [] : [button("Try again", "btn btn-primary", () => install(form))]),
+        back,
+      )
   }
   result.hidden = false
+}
+
+// A failure with a message for the user
+class BuildError extends Error {}
+
+// Unpacks a custom build (a .tar.gz from scripts/bundle.ts --out), checks it
+// and uploads the files the hub doesn't have yet, manifest.json last.
+// Returns the build's version.
+async function uploadBuild(file, data, onProgress) {
+  const files = await readTarGz(file).catch(() => {
+    throw new BuildError("Couldn't read " + file.name + ". Pick the .tar.gz file from Luvaflare's bundle script.")
+  })
+  const manifestFile = files.get("manifest.json")
+  if (!manifestFile) {
+    throw new BuildError(file.name + " has no manifest.json. Pick the .tar.gz file from Luvaflare's bundle script.")
+  }
+  const manifest = JSON.parse(new TextDecoder().decode(manifestFile))
+  if (manifest.app !== data.appId) {
+    throw new BuildError("This is a build of " + (manifest.app || "another app") + ", not " + APPS[data.appId].name + ".")
+  }
+  if (manifest.formatVersion !== BUNDLE_FORMAT_VERSION) {
+    throw new BuildError("This build was made with another version of Luvaflare's bundle script. Build it again with the current one.")
+  }
+  const absent = [
+    ...manifest.modules.map((module) => "modules/" + module.name),
+    ...manifest.assets.map((asset) => "assets/" + asset.hash),
+  ].find((path) => !files.has(path))
+  if (absent) throw new BuildError(file.name + " is incomplete (" + absent + " is missing). Build it again.")
+
+  const query = "appId=" + encodeURIComponent(data.appId) + "&accountId=" + encodeURIComponent(data.accountId)
+  onProgress("Checking which files are new")
+  const { missing } = await request("/api/builds/missing?" + query, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ hashes: manifest.assets.map((asset) => asset.hash) }),
+  }).then((response) => response.json())
+  const extensions = new Map(manifest.assets.map((asset) => {
+    const name = asset.path.split("/").pop()
+    const dot = name.lastIndexOf(".")
+    return [asset.hash, dot > 0 ? name.slice(dot + 1) : ""]
+  }))
+  // [path in the file, path on the hub, extra query]
+  const uploads = [
+    ...missing.map((hash) => ["assets/" + hash, "assets/" + hash, "&ext=" + encodeURIComponent(extensions.get(hash))]),
+    ...manifest.modules.map((module) => ["modules/" + module.name, manifest.version + "/modules/" + module.name, ""]),
+  ]
+  const total = uploads.length + 1
+  let uploaded = 0
+  const put = async ([from, to, extra]) => {
+    await request("/api/builds/file?" + query + "&path=" + encodeURIComponent(to) + extra, {
+      method: "PUT",
+      body: files.get(from),
+    })
+    uploaded++
+    onProgress("Uploaded " + uploaded + " of " + total + " files")
+  }
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (let next = uploads.shift(); next; next = uploads.shift()) await put(next)
+  }))
+  await put(["manifest.json", manifest.version + "/manifest.json", ""])
+  return manifest.version
+}
+
+async function request(url, options) {
+  const response = await fetch(url, options)
+  if (response.status === 401) throw new BuildError("Your sign-in expired. Reload the page and try again.")
+  if (!response.ok) {
+    throw new BuildError((await response.json().catch(() => null))?.error ?? "Uploading the build failed. Try again.")
+  }
+  return response
+}
+
+// A ustar archive: a 512 byte header per file (name, size in octal, type),
+// then its content padded to 512 bytes
+async function readTarGz(file) {
+  const stream = file.stream().pipeThrough(new DecompressionStream("gzip"))
+  const buffer = new Uint8Array(await new Response(stream).arrayBuffer())
+  const decoder = new TextDecoder()
+  const field = (start, length) => {
+    const value = decoder.decode(buffer.subarray(start, start + length))
+    const end = value.indexOf(String.fromCharCode(0))
+    return end === -1 ? value : value.slice(0, end)
+  }
+  const files = new Map()
+  for (let offset = 0; offset + 512 <= buffer.length;) {
+    const name = field(offset, 100)
+    if (!name) break
+    const size = parseInt(field(offset + 124, 12).trim() || "0", 8)
+    const type = field(offset + 156, 1)
+    const prefix = field(offset + 345, 155)
+    let path = prefix ? prefix + "/" + name : name
+    if (path.startsWith("./")) path = path.slice(2)
+    if (type === "0" || type === "") files.set(path, buffer.slice(offset + 512, offset + 512 + size))
+    offset += 512 + Math.ceil(size / 512) * 512
+  }
+  return files
 }
 `
 }

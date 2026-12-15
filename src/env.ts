@@ -2,6 +2,7 @@ import type { ApnsSecrets } from "./push"
 
 export type Env = ApnsSecrets & {
   ASSETS: Fetcher
+  BUNDLES: R2Bucket
   PUSH_RATE_LIMIT: RateLimit
   // The Cloudflare OAuth client every app signs in with (see oauth.ts).
   // LUVAFLARE_CLIENT_ID overrides OAUTH_CLIENT_ID, e.g. for a dev client

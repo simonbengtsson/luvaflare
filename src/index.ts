@@ -5,6 +5,7 @@ import { handleMembers } from "./members"
 import { handleOAuthCallback, startOAuth } from "./oauth"
 import { page } from "./page"
 import { handlePush } from "./push"
+import { handleTokenTest } from "./tokenTest"
 
 // Luvaflare: the hub for the Luva apps that run on people's own Cloudflare
 // accounts (see apps.ts):
@@ -15,7 +16,8 @@ import { handlePush } from "./push"
 // - /connect and /oauth/callback sign in with Cloudflare
 // - POST /<id>/push/apns relays push notifications for the app's native app
 // - everything else is static files in public/ (each app's in public/<id>)
-// Nothing is stored: the Cloudflare token lives in an encrypted cookie.
+// The Cloudflare token lives in an encrypted cookie. Only app releases and
+// custom builds are stored, in the BUNDLES bucket.
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Instead of Cloudflare's error page. The error is in the worker logs.
@@ -43,6 +45,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (app) {
       return handlePush(request, env, app)
     }
+  }
+  // TEMPORARY, see tokenTest.ts
+  if (url.pathname === "/debug/token-test") {
+    return handleTokenTest(request, env)
   }
   if (url.pathname === "/connect") {
     return startOAuth(request, env)

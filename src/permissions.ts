@@ -12,7 +12,7 @@ const BASE_SCOPES = [
   "workers-scripts.admin",
   "access.write",
   "access-acct.write",
-  // The account's member directory (see members.ts)
+  // The account's shared KV namespace (see README.md)
   "workers-kv-storage.write",
   "offline_access",
 ]

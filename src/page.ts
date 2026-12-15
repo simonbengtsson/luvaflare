@@ -91,6 +91,9 @@ export function page(
         background: transparent; border: 1px solid hsl(var(--border)); border-radius: 6px;
       }
       input::placeholder { color: hsl(var(--muted-foreground)); }
+      input[type=file] { height: auto; padding: 8px 12px; }
+      details.custom-build { margin-top: 20px; }
+      details.custom-build summary { cursor: pointer; font-size: 14px; color: hsl(var(--muted-foreground)); }
       input:focus-visible, select:focus-visible, .btn:focus-visible {
         outline: none; border-color: hsl(var(--ring)); box-shadow: 0 0 0 3px hsl(var(--ring) / 0.3);
       }

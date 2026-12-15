@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "cf dev",
     "bundle": "bun scripts/bundle.ts",
-    "deploy": "bun scripts/bundle.ts && cf deploy",
+    "deploy": "cf deploy",
     "check": "cf workers types -q && tsc --noEmit && tsc --noEmit -p scripts",
     "types": "cf workers types"
   },

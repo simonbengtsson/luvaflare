@@ -5,29 +5,38 @@ import { type Api, createApi } from "./cloudflareApi"
 // with their OAuth token: the app's resources (R2 bucket, D1 database,
 // Artifacts namespace), the web app as static assets, a Cloudflare Access app
 // that only lets the account's members in (see setUpAccess), the account's
-// member directory (see README.md), the worker with its Durable
+// shared KV namespace (see README.md), the worker with its Durable
 // Objects, and a workers.dev address. Every step can be rerun, so a failed
 // attempt can simply be retried. The address is enabled last, so an install
 // is never reachable without Access.
 
-// Built by scripts/bundle.ts
+// A release's manifest.json, published by scripts/bundle.ts. The contents are
+// separate files, read with readBundleFile: modules/<name> and each asset in
+// assets/<hash> (base64).
 export type Bundle = {
+  // Which app it's a build of, and the layout's version (see customBuilds.ts).
+  // Missing in releases published before they were added.
+  app?: string
+  formatVersion?: number
   version: string
   compatibilityDate: string
   compatibilityFlags: string[]
   mainModule: string
-  // wasm content is base64
-  modules: { name: string; type: "esm" | "text" | "wasm"; content: string }[]
+  modules: { name: string; type: "esm" | "text" | "wasm" }[]
   durableObjects: { name: string; className: string }[]
   migrations: { tag: string; [step: string]: unknown }[]
   assetsConfig: Record<string, unknown>
-  assets: {
-    path: string
-    hash: string
-    size: number
-    contentType: string
-    base64: string
-  }[]
+  assets: { path: string; hash: string; size: number; contentType: string }[]
+}
+
+// Bumped when the layout changes, so the hub can refuse custom builds made
+// with another version of scripts/bundle.ts
+export const BUNDLE_FORMAT_VERSION = 1
+
+const MODULE_CONTENT_TYPES: Record<Bundle["modules"][number]["type"], string> = {
+  esm: "application/javascript+module",
+  text: "text/plain",
+  wasm: "application/wasm",
 }
 
 const RESOURCE_STEPS: Record<Resource["type"], string> = {
@@ -40,6 +49,7 @@ const RESOURCE_STEPS: Record<Resource["type"], string> = {
 export function getProvisionSteps(app: App) {
   return [
     "Check name",
+    "Check build",
     ...app.resources.map((resource) => RESOURCE_STEPS[resource.type]),
     "Upload web app",
     "Find workers.dev address",
@@ -111,9 +121,14 @@ export async function provision(options: {
   accountId: string
   slug: string
   bundle: Bundle
+  // A fork's build uploaded on the hub (see customBuilds.ts), and why it
+  // can't be installed
+  custom?: { problem: string | null }
+  // A file of the release, e.g. "modules/index.js"
+  readBundleFile: (path: string) => Promise<Blob>
   onStep: (step: ProvisionStep) => void
 }): Promise<string | null> {
-  const { app, token, accountId, slug, bundle, onStep } = options
+  const { app, token, accountId, slug, bundle, custom, readBundleFile, onStep } = options
   const noun = app.noun.singular
   // The worker and its resources share one name
   const scriptName = `${app.id}-${slug}`
@@ -157,6 +172,7 @@ export async function provision(options: {
 
   let migrationTag: string | null = null
   let existingBindings: string[] = []
+  let existingClasses: string[] = []
   const canInstall = await step("Check name", async () => {
     const scripts = await api<{ id: string; migration_tag?: string }[]>(
       "GET",
@@ -168,7 +184,7 @@ export async function provision(options: {
     }
 
     // Only ever overwrite workers that this installer created
-    const settings = await api<{ bindings: { name: string }[] }>(
+    const settings = await api<{ bindings: { name: string; type: string; class_name?: string }[] }>(
       "GET",
       `${account}/workers/scripts/${scriptName}/settings`,
     )
@@ -179,9 +195,37 @@ export async function provision(options: {
     }
     migrationTag = existing.migration_tag ?? null
     existingBindings = settings.bindings.map((binding) => binding.name)
+    existingClasses = settings.bindings.flatMap((binding) =>
+      binding.type === "durable_object_namespace" && binding.class_name ? [binding.class_name] : [],
+    )
     return `Updating existing ${noun} ${scriptName}`
   })
   if (!canInstall) {
+    return null
+  }
+
+  // The install's data lives in its Durable Objects, so a build has to keep
+  // their classes and continue from the deployed migration. Matters most for
+  // custom builds, but costs nothing for releases.
+  const isBuildOk = await step("Check build", async () => {
+    if (custom?.problem) {
+      throw new ProvisionError(custom.problem)
+    }
+    const classes = bundle.durableObjects.map((durableObject) => durableObject.className)
+    const missingClass = existingClasses.find((className) => !classes.includes(className))
+    if (missingClass) {
+      throw new ProvisionError(
+        `This build doesn't have the ${missingClass} Durable Object the ${noun} stores its data in, so installing it would lose that data.`,
+      )
+    }
+    if (migrationTag && !bundle.migrations.some((migration) => migration.tag === migrationTag)) {
+      throw new ProvisionError(
+        `This build doesn't include the ${noun}'s current migration (${migrationTag}), so installing it could break its data. Build from a version that includes it.`,
+      )
+    }
+    return custom ? `Custom build ${bundle.version}` : `Version ${bundle.version}`
+  })
+  if (!isBuildOk) {
     return null
   }
 
@@ -224,10 +268,11 @@ export async function provision(options: {
     // last upload returns the token that attaches the assets to the worker.
     for (const bucket of session.buckets ?? []) {
       const form = new FormData()
-      for (const hash of bucket) {
-        const asset = assetsByHash.get(hash)!
-        form.append(hash, new File([asset.base64], hash, { type: asset.contentType }))
-      }
+      const files = await Promise.all(bucket.map((hash) => readBundleFile(`assets/${hash}`)))
+      bucket.forEach((hash, index) => {
+        const type = assetsByHash.get(hash)!.contentType
+        form.append(hash, new File([files[index]], hash, { type }))
+      })
       const uploaded = await createApi(session.jwt)<{ jwt?: string }>(
         "POST",
         `${account}/workers/assets/upload?base64=true`,
@@ -261,17 +306,17 @@ export async function provision(options: {
     return null
   }
 
-  let directoryId = ""
-  const hasDirectory = await step("Set up shared app data", async () => {
-    const existing = await findDirectory(api, accountId)
-    directoryId =
+  let kvId = ""
+  const hasKv = await step("Set up shared app data", async () => {
+    const existing = await findKv(api, accountId)
+    kvId =
       existing ??
       (await api<{ id: string }>("POST", `${account}/storage/kv/namespaces`, {
-        title: DIRECTORY_NAME,
+        title: KV_TITLE,
       })).id
-    return existing ? `${DIRECTORY_NAME} already exists` : `Created ${DIRECTORY_NAME}`
+    return existing ? `${KV_TITLE} already exists` : `Created ${KV_TITLE}`
   })
-  if (!hasDirectory) {
+  if (!hasKv) {
     return null
   }
 
@@ -299,7 +344,7 @@ export async function provision(options: {
             class_name: durableObject.className,
           })),
           ...resourceBindings,
-          { type: "kv_namespace", name: "LUVAFLARE_DIRECTORY", namespace_id: directoryId },
+          { type: "kv_namespace", name: "LUVAFLARE_KV", namespace_id: kvId },
           { type: "plain_text", name: versionBinding, text: bundle.version },
           { type: "plain_text", name: "CF_ACCESS_AUD", text: access!.aud },
           { type: "plain_text", name: "CF_ACCESS_JWKS_URL", text: access!.jwksUrl },
@@ -311,9 +356,13 @@ export async function provision(options: {
         observability: { enabled: true },
       }),
     )
-    for (const module of bundle.modules) {
-      form.append(module.name, moduleFile(module))
-    }
+    const files = await Promise.all(
+      bundle.modules.map((module) => readBundleFile(`modules/${module.name}`)),
+    )
+    bundle.modules.forEach((module, index) => {
+      const type = MODULE_CONTENT_TYPES[module.type]
+      form.append(module.name, new File([files[index]], module.name, { type }))
+    })
 
     await api("PUT", `${account}/workers/scripts/${scriptName}`, form)
     return `Uploaded version ${bundle.version}`
@@ -331,9 +380,10 @@ export async function provision(options: {
       url: `https://${hostname}`,
       version: bundle.version,
       missingFeatures: getMissingFeatures(app, createdResources),
+      ...(custom ? { custom: true } : {}),
       updatedAt: new Date().toISOString(),
     }
-    await putDirectoryKey(api, accountId, directoryId, `installs/${scriptName}`, "", metadata)
+    await putKvKey(api, accountId, kvId, `installs/${scriptName}`, "", metadata)
     return `Listed in My apps as ${scriptName}`
   })
   if (!isRegistered) {
@@ -475,7 +525,7 @@ async function setUpAccess(api: Api, app: App, accountId: string, hostname: stri
   const email = (await api<{ email: string }>("GET", "/user")).email.toLowerCase()
   const policy = await getMembersPolicy(api, accountId)
   const members = policy ? getMembers(policy) : await getAccountMemberEmails(api, accountId)
-  // Saved even when unchanged, which also brings the directory up to date
+  // Saved even when unchanged, which also brings the shared KV up to date
   const policyId = await saveMembers(api, accountId, policy, [...new Set([...members, email])])
 
   const publicPaths = app.publicPaths ?? []
@@ -567,20 +617,20 @@ export async function saveMembers(
     body,
   )
   // Mirrored for the apps, which can't read the policy (see README.md).
-  // Before the first install there's no directory yet.
-  const directoryId = await findDirectory(api, accountId)
-  if (directoryId) {
+  // Before the first install there's no shared KV yet.
+  const kvId = await findKv(api, accountId)
+  if (kvId) {
     const access = {
       emails: members.filter((member) => !member.startsWith("@")),
       domains: members.filter((member) => member.startsWith("@")).map((domain) => domain.slice(1)),
       updatedAt: new Date().toISOString(),
     }
-    await putDirectoryKey(api, accountId, directoryId, "access", JSON.stringify(access), {})
+    await putKvKey(api, accountId, kvId, "access", JSON.stringify(access), {})
   }
   return saved.id
 }
 
-// An install's key in the directory, installs/<app id>-<slug> (see README.md)
+// An install's key in the shared KV, installs/<app id>-<slug> (see README.md)
 export type InstallEntry = {
   app: string
   slug: string
@@ -588,6 +638,8 @@ export type InstallEntry = {
   version: string
   // Features of optional resources the install doesn't have yet
   missingFeatures: string[]
+  // Runs a custom build (see customBuilds.ts), so updates don't replace it
+  custom?: boolean
   updatedAt: string
 }
 
@@ -597,10 +649,10 @@ export function getMissingFeatures(app: App, resources: Resource[]) {
     .map((resource) => resource.optional!.feature)
 }
 
-async function putDirectoryKey(
+async function putKvKey(
   api: Api,
   accountId: string,
-  directoryId: string,
+  kvId: string,
   key: string,
   value: string,
   metadata: object,
@@ -610,20 +662,20 @@ async function putDirectoryKey(
   form.append("metadata", JSON.stringify(metadata))
   await api(
     "PUT",
-    `/accounts/${accountId}/storage/kv/namespaces/${directoryId}/values/${encodeURIComponent(key)}`,
+    `/accounts/${accountId}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent(key)}`,
     form,
   )
 }
 
-// One KV namespace per account, bound to every install as LUVAFLARE_DIRECTORY
-const DIRECTORY_NAME = "luvaflare-directory"
+// One KV namespace per account, bound to every install as LUVAFLARE_KV
+const KV_TITLE = "luvaflare-kv"
 
-export async function findDirectory(api: Api, accountId: string) {
+export async function findKv(api: Api, accountId: string) {
   const namespaces = await api<{ id: string; title: string }[]>(
     "GET",
     `/accounts/${accountId}/storage/kv/namespaces?per_page=100`,
   )
-  return namespaces.find((namespace) => namespace.title === DIRECTORY_NAME)?.id ?? null
+  return namespaces.find((namespace) => namespace.title === KV_TITLE)?.id ?? null
 }
 
 // Without them when the token can't list members, since the user is added
@@ -655,11 +707,4 @@ function getPendingMigrations(migrations: Bundle["migrations"], currentTag: stri
   }
 }
 
-function moduleFile(module: Bundle["modules"][number]) {
-  if (module.type === "wasm") {
-    const bytes = Uint8Array.from(atob(module.content), (c) => c.charCodeAt(0))
-    return new File([bytes], module.name, { type: "application/wasm" })
-  }
-  const type = module.type === "esm" ? "application/javascript+module" : "text/plain"
-  return new File([module.content], module.name, { type })
-}
+

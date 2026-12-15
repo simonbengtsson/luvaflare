@@ -7,7 +7,7 @@
 // - workers, buckets, databases and namespaces are named luvachat-<slug>
 // - installed workers carry a LUVACHAT_VERSION binding (the bundle version),
 //   which is how the hub recognizes them
-// - static files are public/luvachat (bundle/ is built by scripts/bundle.ts)
+// - static files are public/luvachat
 // - its push relay is POST /luvachat/push/apns
 
 export type Resource = {
