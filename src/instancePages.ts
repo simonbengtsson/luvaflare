@@ -1,3 +1,4 @@
+import { track } from "./analytics"
 import { type App, apps, capitalize, findApp } from "./apps"
 import { type Api, createApi } from "./cloudflareApi"
 import {
@@ -191,11 +192,12 @@ export async function handleInstancePages(
     void (async () => {
       if (!bundle) {
         const isDone = await uninstall({ app, token: session.token, accountId, slug, onStep })
+        track(request, isDone ? "app_uninstalled" : "app_uninstall_failed", { app: app.id }, accountId)
         await send({ type: "done", isDone })
         await writer.close()
         return
       }
-      const installUrl = await provision({
+      const { url: installUrl, isUpdate } = await provision({
         app,
         token: session.token,
         accountId,
@@ -209,6 +211,14 @@ export async function handleInstancePages(
           ).then((object) => object.blob()),
         onStep,
       })
+      track(
+        request,
+        isUpdate
+          ? installUrl ? "app_updated" : "app_update_failed"
+          : installUrl ? "app_installed" : "app_install_failed",
+        { app: app.id, version: bundle.version, custom: Boolean(customVersion) },
+        accountId,
+      )
       const label = `Open ${app.noun.singular}`
       await send({
         type: "done",

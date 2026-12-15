@@ -1,3 +1,4 @@
+import { trackPageview } from "./analytics"
 import { findApp } from "./apps"
 import type { Env } from "./env"
 import { handleInstancePages } from "./instancePages"
@@ -21,7 +22,7 @@ import { handleTokenTest } from "./tokenTest"
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Instead of Cloudflare's error page. The error is in the worker logs.
-    return handle(request, env).catch((error) => {
+    const response = await handle(request, env).catch((error) => {
       console.error("Request failed", request.method, new URL(request.url).pathname, error)
       // Pages and form posts get a page, the hub's own fetches JSON
       if (!request.headers.get("accept")?.includes("text/html")) {
@@ -34,6 +35,8 @@ export default {
         { status: 500 },
       )
     })
+    trackPageview(request, response)
+    return response
   },
 }
 

@@ -1,3 +1,4 @@
+import { track } from "./analytics"
 import { findApp } from "./apps"
 import { type Env, getOAuthClient, type OAuthClient } from "./env"
 import { page } from "./page"
@@ -70,6 +71,7 @@ export async function handleOAuthCallback(request: Request, env: Env) {
   }
   const url = new URL(request.url)
   if (url.searchParams.get("error")) {
+    track(request, "sign_in_failed", { error: url.searchParams.get("error") })
     return signInFailedPage(Object.fromEntries(url.searchParams))
   }
 
@@ -92,6 +94,7 @@ export async function handleOAuthCallback(request: Request, env: Env) {
   })
   const token = (await tokenResponse.json()) as Record<string, unknown>
   if (!tokenResponse.ok) {
+    track(request, "sign_in_failed", { error: token.error })
     return signInFailedPage(token)
   }
 
@@ -104,6 +107,7 @@ export async function handleOAuthCallback(request: Request, env: Env) {
     token: token.access_token as string,
     scopes: ((token.scope as string | undefined) ?? scope).split(" "),
   }
+  track(request, "signed_in", { next: new URL(getLocalPath(next), url).pathname })
   return new Response(null, {
     status: 302,
     headers: [

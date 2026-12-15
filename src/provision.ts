@@ -127,7 +127,7 @@ export async function provision(options: {
   // A file of the release, e.g. "modules/index.js"
   readBundleFile: (path: string) => Promise<Blob>
   onStep: (step: ProvisionStep) => void
-}): Promise<string | null> {
+}): Promise<{ url: string | null; isUpdate: boolean }> {
   const { app, token, accountId, slug, bundle, custom, readBundleFile, onStep } = options
   const noun = app.noun.singular
   // The worker and its resources share one name
@@ -136,6 +136,7 @@ export async function provision(options: {
   const api = createApi(token)
   const versionBinding = getVersionBinding(app)
   let installUrl: string | null = null
+  let isUpdate = false
 
   const step = async (
     label: string,
@@ -193,6 +194,7 @@ export async function provision(options: {
         `${scriptName} already exists and isn't ${app.noun.article} ${app.name} ${noun}. Pick another name.`,
       )
     }
+    isUpdate = true
     migrationTag = existing.migration_tag ?? null
     existingBindings = settings.bindings.map((binding) => binding.name)
     existingClasses = settings.bindings.flatMap((binding) =>
@@ -201,7 +203,7 @@ export async function provision(options: {
     return `Updating existing ${noun} ${scriptName}`
   })
   if (!canInstall) {
-    return null
+    return { url: null, isUpdate }
   }
 
   // The install's data lives in its Durable Objects, so a build has to keep
@@ -226,7 +228,7 @@ export async function provision(options: {
     return custom ? `Custom build ${bundle.version}` : `Version ${bundle.version}`
   })
   if (!isBuildOk) {
-    return null
+    return { url: null, isUpdate }
   }
 
   const resourceBindings: object[] = []
@@ -244,7 +246,7 @@ export async function provision(options: {
       existingBindings.includes(resource.binding) ? undefined : resource.optional,
     )
     if (!isCreated) {
-      return null
+      return { url: null, isUpdate }
     }
   }
 
@@ -286,7 +288,7 @@ export async function provision(options: {
     return `${bundle.assets.length} files (${uploadedCount} uploaded)`
   })
   if (!hasAssets) {
-    return null
+    return { url: null, isUpdate }
   }
 
   let hostname = ""
@@ -303,7 +305,7 @@ export async function provision(options: {
     return existing ? hostname : `${hostname} (created ${subdomain}.workers.dev)`
   })
   if (!hasHostname) {
-    return null
+    return { url: null, isUpdate }
   }
 
   let kvId = ""
@@ -317,7 +319,7 @@ export async function provision(options: {
     return existing ? `${KV_TITLE} already exists` : `Created ${KV_TITLE}`
   })
   if (!hasKv) {
-    return null
+    return { url: null, isUpdate }
   }
 
   let access: { aud: string; jwksUrl: string } | null = null
@@ -326,7 +328,7 @@ export async function provision(options: {
     return `People on the Members page can sign in with their email (${access.jwksUrl.split("/")[2]})`
   })
   if (!hasAccess) {
-    return null
+    return { url: null, isUpdate }
   }
 
   const uploaded = await step("Upload worker", async () => {
@@ -368,7 +370,7 @@ export async function provision(options: {
     return `Uploaded version ${bundle.version}`
   })
   if (!uploaded) {
-    return null
+    return { url: null, isUpdate }
   }
 
   // Lists the install for My apps and the account's other apps. After the
@@ -387,7 +389,7 @@ export async function provision(options: {
     return `Listed in My apps as ${scriptName}`
   })
   if (!isRegistered) {
-    return null
+    return { url: null, isUpdate }
   }
 
   const isEnabled = await step("Enable workers.dev address", async () => {
@@ -399,7 +401,7 @@ export async function provision(options: {
     return installUrl
   })
   if (!isEnabled) {
-    return null
+    return { url: null, isUpdate }
   }
 
   // A new address and Access app take a while to reach Cloudflare's edge
@@ -420,7 +422,7 @@ export async function provision(options: {
     return "Still starting. It can take a few more minutes before it opens."
   })
 
-  return installUrl
+  return { url: installUrl, isUpdate }
 }
 
 // Creates the resource unless it exists, and returns its worker binding
